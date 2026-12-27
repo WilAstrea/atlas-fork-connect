@@ -35,12 +35,14 @@ import { SceneSwitch } from './sceneSwitch.mts';
 import { CutsceneKeeper } from '../src/app/online/scene/cutsceneKeeper';
 import { BoardSceneView } from '../src/app/online/obsidian/BoardSceneView';
 import type { DecodedImage } from '../src/app/online/assets/AssetLoader';
-import type { AssetMime } from '../src/app/online/assets/assetIds';
+import { isVideoMime, type AssetMime } from '../src/app/online/assets/assetIds';
 import { Menu } from './menu.mts';
 import { PageToolbar } from './toolbar.mts';
 import { mountDaggerheart } from './daggerheart/table.mts';
 import { Addons } from './addons/addons.mts';
 import '../src/daggerheart/daggerheart.css';
+import { pictureOf } from './initiativeView.mts';
+import { TurnBannerView } from './turnBannerView.mts';
 
 const VERSION = '0.1.0';
 
@@ -76,6 +78,14 @@ const fitButton = element<HTMLButtonElement>('fit-map');
 let session: PlayerSession | null = null;
 /** A cutscene runs: the tools are locked. */
 let cutsceneLocked = false;
+/** Whether the 3D board died here last time even drawn its leanest (from the board's chunk, once it is loaded). */
+let boardDied: (() => boolean) | null = null;
+const boardNotice = element<HTMLElement>('board-notice');
+/** Says, for a while, why the map opened in 2D: the board closed this page last time. */
+function showBoardHeld(): void {
+  boardNotice.hidden = false;
+  window.setTimeout(() => { boardNotice.hidden = true; }, 10000);
+}
 /** Whether the GM takes dice thrown on the board, and its rules: the board's Roll dice (the one tool a cutscene leaves) throws and sends them. */
 let boardDice: BoardDiceOffer | null = null;
 // The lookup runs at draw time, in a later animation frame, so `loader` below is already set;
@@ -143,7 +153,12 @@ const map: SceneSwitch | null = surface
       note: { panel: element('note-panel'), title: element('note-title'), body: element('note-body'), closeButton: element('note-close') },
       doc: document,
     }),
-    loadBoard: () => import('./tabletopBoard.mts').then((chunk) => chunk.webPlayerBoard()),
+    loadBoard: () => import('./tabletopBoard.mts').then((chunk) => {
+      boardDied = chunk.boardDiedLeanest;
+      return chunk.webPlayerBoard();
+    }),
+    boardGaveOut: () => boardDied?.() ?? false,
+    onBoardHeld: () => showBoardHeld(),
     canvas, boardEl,
     dimensionButton: element('dimension-button'),
     eyeButton: element('eye-button'),
@@ -230,9 +245,29 @@ const toolbar = new PageToolbar({
 // The board's own buttons (2D/3D, Eyes, AR) at the toolbar's end.
 toolbar.addGroup(element('board-buttons'));
 let assetsFrame: number | null = null;
-/** The page's images, each with a URL of its bytes too (Tabletop's board loads textures by URL). */
-async function decodeWithUrl(bytes: ArrayBuffer, mime: AssetMime): Promise<DecodedImage | null> {
-  const decoded = await decodeImage(bytes, mime);
+/** A phone's or tablet's page decodes no picture larger than this (`decodeImage`). */
+const PHONE_PICTURE_SIDE = 4096;
+const shortOfMemory = ((): boolean => {
+  try {
+    return window.matchMedia('(pointer: coarse)').matches || Math.min(window.screen.width, window.screen.height) < 700;
+  } catch {
+    return false;
+  }
+})();
+/** Stands in for a picture only the 3D board reads (by URL): never drawn. */
+let standIn: HTMLCanvasElement | null = null;
+/**
+ * The page's images, each with a URL of its bytes too (Tabletop's board loads textures by URL). A file only the board
+ * reads (a material's map, a stacked scene's floor) is not decoded at all: the board decodes it itself, at the size it
+ * draws it, and the page would otherwise hold every map whole (an old iPad's tab is killed by them).
+ */
+async function decodeWithUrl(bytes: ArrayBuffer, mime: AssetMime, use?: { boardOnly: boolean }): Promise<DecodedImage | null> {
+  if (use?.boardOnly && !isVideoMime(mime)) {
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    standIn ??= Object.assign(document.createElement('canvas'), { width: 1, height: 1 });
+    return { image: standIn, width: 1, height: 1, urlOnly: true, url, release: () => URL.revokeObjectURL(url) } as DecodedImage;
+  }
+  const decoded = await decodeImage(bytes, mime, shortOfMemory ? PHONE_PICTURE_SIDE : Infinity);
   if (!decoded) return null;
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   return { ...decoded, url, release: () => { decoded.release?.(); URL.revokeObjectURL(url); } } as DecodedImage;
@@ -365,6 +400,15 @@ function render(state: PlayerSessionState): void {
   if (ended) map?.dispose();
 }
 
+/** The turn banner, in the middle of the table over the map or the board; it draws a token's art from the page's loaded images. */
+const turnBanner = new TurnBannerView({
+  host: element('turn-banner'),
+  portrait: (assetId) => {
+    const art = loader.image(assetId);
+    return art ? pictureOf(art, document) : null;
+  },
+});
+
 /** The map, and the widget and initiative lists, shown only on the table screen. */
 function renderScene(): void {
   const view = pageScreen(sessionState, scene !== null);
@@ -377,6 +421,8 @@ function renderScene(): void {
   }
   fillList(widgetList, shown ? widgetLines(shown.widgets) : []);
   daggerheart.widgets(shown ? shown.widgets : []);
+  // The turn banner over the table, 2D or 3D: it names the turn as it moves on, as Atlas's own player page does (nothing during a cutscene).
+  turnBanner.update(cutsceneLocked ? null : shown);
   // Read-only, for checking in the developer tools what this page received.
   (window as unknown as { atlasScene: PlayerScene | null }).atlasScene = shown;
 }

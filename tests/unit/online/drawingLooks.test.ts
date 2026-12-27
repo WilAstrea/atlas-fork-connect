@@ -23,6 +23,48 @@ describe("Atlas 0.16's drawings as players get them", () => {
     expect(['fill', 'holes', 'rotation'].filter((key) => key in old)).toEqual([]);
   });
 
+  it("a drawing on a wall's top goes flat at its height; one on a door's leaf names its door", () => {
+    const line = [{ x: 10, y: 50 }, { x: 30, y: 50 }];
+    expect(projectDrawingShape(stroke({ points: line, tabletop: { heights: [80, 80], top: true } }))!.wall).toEqual({ heights: [80, 80], normal: { x: 0, y: 0 }, top: true });
+    expect(projectDrawingShape(stroke({ points: line, tabletop: { heights: [20, 30], normal: { x: 1, y: 0 }, door: 'door-1' } }))!.wall).toEqual({ heights: [20, 30], normal: { x: 1, y: 0 }, door: 'door-1' });
+    const drawing = { type: 'pen', order: 1, points: line, color: '#000000', width: 3, opacity: 1, icon: null };
+    expect(isDrawingRecords({ a: { ...drawing, wall: { heights: [80, 80], normal: { x: 0, y: 0 }, top: true } } })).toBe(true);
+    expect(isDrawingRecords({ a: { ...drawing, wall: { heights: [1, 2], normal: { x: 1, y: 0 }, door: 'door-1' } } })).toBe(true);
+    expect(isDrawingRecords({ a: { ...drawing, wall: { heights: [1, 2], normal: { x: 1, y: 0 }, door: 7 } } })).toBe(false);
+  });
+
+  it("a piece Atlas's 2D eraser cut from a wall's drawing goes with its heights worked out again, still on the wall", () => {
+    // The original: along the wall (x) at 0, 40, 80, 120, heights 10, 50, 20, 60; its pieces keep that whole extra.
+    const extra = { heights: [10, 50, 20, 60], normal: { x: 0, y: 1 }, along: [0, 40, 80, 120] };
+    const first = projectDrawingShape(stroke({ points: [{ x: 0, y: 100 }, { x: 40, y: 100 }, { x: 53, y: 100 }], tabletop: extra }))!;
+    expect(first.wall!.heights).toEqual([10, 50, 40.3]);
+    const second = projectDrawingShape(stroke({ points: [{ x: 67, y: 100 }, { x: 80, y: 100 }, { x: 120, y: 100 }], tabletop: extra }))!;
+    expect(second.wall!.heights[0]).toBeCloseTo(29.75, 0);
+    expect(second.wall!.heights.slice(1)).toEqual([20, 60]);
+    expect(second.wall!.normal).toEqual({ x: 0, y: 1 });
+    // One from before `along` was kept: the mean of the original's heights.
+    const old = projectDrawingShape(stroke({ points: [{ x: 67, y: 100 }, { x: 80, y: 100 }], tabletop: { heights: [10, 50, 20, 60], normal: { x: 0, y: 1 } } }))!;
+    expect(old.wall!.heights).toEqual([35, 35]);
+  });
+
+  it("a drawing Tabletop's board painted on a wall goes with each point's height and the face's normal, unsimplified; dashes and arrowheads go too", () => {
+    const up = [{ x: 10, y: 50 }, { x: 10, y: 50 }, { x: 10, y: 50 }, { x: 12, y: 50 }];
+    const wall = projectDrawingShape(stroke({ points: up, tabletop: { heights: [5, 20, 35, 36], normal: { x: 0, y: 2 } }, dash: 'dotted', ends: 'both' }))!;
+    expect(wall.points).toHaveLength(4);
+    expect(wall.wall).toEqual({ heights: [5, 20, 35, 36], normal: { x: 0, y: 1 } });
+    expect([wall.dash, wall.ends]).toEqual(['dotted', 'both']);
+    // Heights that no longer fit and points off the face (a drawing turned in Atlas's 2D map): a drawing like any other.
+    const turned = projectDrawingShape(stroke({ points: [{ x: 10, y: 50 }, { x: 14, y: 58 }, { x: 18, y: 66 }, { x: 22, y: 74 }], tabletop: { heights: [5, 20], normal: { x: 0, y: 1 } } }))!;
+    expect(turned.wall).toBeUndefined();
+    // A closed line has no arrowheads.
+    expect(projectDrawingShape(stroke({ ends: 'end' }))!.ends).toBeUndefined();
+    const drawing = { type: 'pen', order: 1, points: up, color: '#000000', width: 3, opacity: 1, icon: null };
+    expect(isDrawingRecords({ a: { ...drawing, wall: { heights: [1, 2, 3, 4], normal: { x: 0, y: 1 } }, dash: 'dashed', ends: 'end' } })).toBe(true);
+    expect(isDrawingRecords({ a: { ...drawing, wall: { heights: [1, 2], normal: { x: 0, y: 1 } } } })).toBe(false);
+    expect(isDrawingRecords({ a: { ...drawing, wall: { heights: [1, 2, 3, 4], normal: { x: 0, y: 0 } } } })).toBe(false);
+    expect(isDrawingRecords({ a: { ...drawing, dash: 'wavy' } })).toBe(false);
+  });
+
   it('a scene with them is well formed; a fill or holes that are none are refused', () => {
     const drawing = (more: Partial<PlayerDrawing> & Record<string, unknown>): PlayerDrawing => ({ type: 'rectangle', order: 1, points: square, color: '#000000', width: 0, opacity: 1, icon: null, ...more } as PlayerDrawing);
     expect(isDrawingRecords({ a: drawing({ fill: 'solid', holes: [hole] }), b: drawing({ type: 'icon', icon: 'pin', rotation: 45 }) })).toBe(true);

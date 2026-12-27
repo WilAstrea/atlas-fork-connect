@@ -50,6 +50,38 @@ describe('stock Atlas stand-in', () => {
     expect(aligned()).toEqual({ x: 1.2, y: 1.2 });
   });
 
+  it("hands out the scene's weather, and follows it as Atlas changes it (Atlas 0.22), for Tabletop's board players", () => {
+    const { app, atlas, a } = setup();
+    const extension = stockAtlasApi(app, atlas).connect(fakeConnectPlugin(app));
+    const weather = (): unknown => (extension.views.snapshot('view-a') as { weather?: unknown } | null)?.weather;
+    const seen: unknown[] = [];
+    extension.views.subscribe('view-a', (snapshot) => seen.push((snapshot as { weather?: unknown }).weather));
+    expect(weather()).toBeUndefined();
+    const rain = { kind: 'rain', direction: 90, speed: 0.5, density: 0.5 };
+    a.scene.set({ weather: rain } as never);
+    expect(weather()).toEqual(rain);
+    expect(seen.at(-1)).toEqual(rain);
+    a.scene.set({ weather: { ...rain, density: 0.6 } } as never);
+    expect(seen.at(-1)).toEqual({ ...rain, density: 0.6 });
+    a.scene.set({ weather: null } as never);
+    expect(weather()).toBeUndefined();
+  });
+
+  it("hands out the scene's fog look, and follows it as Atlas changes it (Atlas 0.22), for Tabletop's board players", () => {
+    const { app, atlas, a } = setup();
+    const extension = stockAtlasApi(app, atlas).connect(fakeConnectPlugin(app));
+    const look = (): unknown => (extension.views.snapshot('view-a') as { fogLook?: unknown } | null)?.fogLook;
+    const seen: unknown[] = [];
+    extension.views.subscribe('view-a', (snapshot) => seen.push((snapshot as { fogLook?: unknown }).fogLook));
+    expect(look()).toBeUndefined();
+    const mist = { kind: 'picture', path: 'Art/mist.png', fit: { mode: 'stretch' } };
+    a.scene.set({ fogLook: mist } as never);
+    expect(look()).toEqual(mist);
+    expect(seen.at(-1)).toEqual(mist);
+    a.scene.set({ fogLook: { ...mist, fit: { mode: 'tile', scale: 2 } } } as never);
+    expect(seen.at(-1)).toEqual({ ...mist, fit: { mode: 'tile', scale: 2 } });
+  });
+
   it("follows a map image Atlas replaced, on the scene's own map and on a level's (Atlas 0.10, 'Replace map image')", () => {
     const { app, atlas, a } = setup();
     const extension = stockAtlasApi(app, atlas).connect(fakeConnectPlugin(app));
@@ -218,13 +250,22 @@ describe('stock Atlas stand-in', () => {
     const plugin = fakeConnectPlugin(app);
     const extension = stockAtlasApi(app, atlas).connect(plugin);
     // The GM's rolls stay private unless the GM shares them (`showDiceRolls`, off by default in Atlas).
-    expect(extension.settings.get('playerView')).toEqual({ showGrid: true, showTokenNameplates: false, showWidgets: false, showInitiative: false, showDiceRolls: false, movesOnTurn: false, dragDistance: 'always' });
+    expect(extension.settings.get('playerView')).toEqual({ showGrid: true, showTokenNameplates: false, showWidgets: false, showInitiative: false, showDiceRolls: false, movesOnTurn: false, turnBanner: true, dragDistance: 'always' });
     expect(extension.rules.forMap('maps/one.atlasmap').collectionId).toBeNull();
     // Atlas 0.15: the GM's drag-distance choice, and each map's movement (none here: no view, no index).
     (atlas.settingsService as { getDragDistance?: () => unknown }).getDragDistance = () => 'combat';
     expect(extension.settings.get('playerView')).toMatchObject({ dragDistance: 'combat' });
     (atlas.settingsService as { getDragDistance?: () => unknown }).getDragDistance = () => 'sometimes';
     expect(extension.settings.get('playerView')).toMatchObject({ dragDistance: 'always' });
+    // The tracker's Turn banner switch (Atlas's `initiativeTurnOptions().banner`): on unless Atlas says it is off, and on where it cannot be read.
+    const turn = atlas.settingsService as { initiativeTurnOptions?: () => unknown };
+    turn.initiativeTurnOptions = () => ({ banner: false, movesOnTurn: false });
+    expect(extension.settings.get('playerView')).toMatchObject({ turnBanner: false });
+    turn.initiativeTurnOptions = () => ({ banner: true });
+    expect(extension.settings.get('playerView')).toMatchObject({ turnBanner: true });
+    turn.initiativeTurnOptions = () => { throw new Error('gone'); };
+    expect(extension.settings.get('playerView')).toMatchObject({ turnBanner: true });
+    delete turn.initiativeTurnOptions;
     expect((extension.rules as { movementFor?: (path: string) => unknown }).movementFor?.('maps/one.atlasmap')).toBeNull();
     extension.presentation.addTarget({ id: 'online', label: 'online players', isActive: () => true });
     plugin.unload();

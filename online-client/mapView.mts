@@ -17,12 +17,16 @@ import type { ScreenPoint } from '../src/app/online/view/camera';
 import { CameraController } from '../src/app/online/view/CameraController';
 import type { ImageLookup, ModelLookup } from '../src/app/online/view/layers/layerTypes';
 import { createSceneLayers } from '../src/app/online/view/layers/sceneLayers';
+import { createWeatherLayer } from '../src/app/online/view/layers/weatherLayer';
 import type { MiniLayer } from '../src/app/online/view/minis/miniLayer';
 import { pixelRatioFor, PlayerViewRenderer } from '../src/app/online/view/PlayerViewRenderer';
 import { TokenMoves } from '../src/app/online/view/TokenMoves';
 import type { MeasureChoice } from '../src/app/online/view/tools/MeasureTool';
 import { PlayerTools, type PlayerTool, type TemplateChange } from '../src/app/online/view/tools/PlayerTools';
 import { createToolsLayer } from '../src/app/online/view/tools/toolsLayer';
+import { createRangesLayer } from '../src/app/online/view/layers/rangesLayer';
+import { createAreasLayer } from '../src/app/online/view/layers/areasLayer';
+import { createAreaLightsLayer } from '../src/app/online/view/layers/areaLightsLayer';
 import { ViewInput } from '../src/app/online/view/ViewInput';
 import type { ViewSurface } from '../src/app/online/view/ViewSurface';
 import { whenTokenRingLoaded } from '../src/app/online/view/canvasSurface';
@@ -158,11 +162,18 @@ export class MapView {
       images: options.images,
       ...(options.models ? { models: options.models } : {}),
       layers: createSceneLayers(options.minis ? { minis: options.minis } : {}),
+      // Atlas's weather over the map, under the fog; no cost while the scene has none.
+      weather: createWeatherLayer({ invalidate: () => this.renderer.invalidate() }),
+      // The areas the GM's walls cut, under the fog (Atlas lays their bodies under its lighting); no cost while the scene tells no cut.
+      bodies: createAreasLayer({ overlay: () => this.tools.overlay() }, { invalidate: () => this.renderer.invalidate() }),
+      // The light of the GM's kept areas (and their magical darkness), under the fog; no cost while the scene tells none.
+      lights: createAreaLightsLayer({ invalidate: () => this.renderer.invalidate() }),
       // Read at draw time, once the tools exist.
-      overlays: [createPinsLayer(), createToolsLayer({ overlay: () => this.tools.overlay(), isAnimating: () => this.tools.isAnimating() })],
+      overlays: [createPinsLayer(), createRangesLayer(), createToolsLayer({ overlay: () => this.tools.overlay(), isAnimating: () => this.tools.isAnimating() })],
       requestFrame: (draw) => frames.request(draw),
       cancelFrame: (handle) => frames.cancel(handle),
       isHidden: options.isHidden ?? ((): boolean => document.hidden),
+      now: () => performance.now(),
       isDark: () => this.isDark(),
     });
     this.watchTheme();
@@ -175,7 +186,7 @@ export class MapView {
       moves: this.moves,
       toWorld: (point) => this.camera.toWorld(point),
       zoom: () => this.camera.current().zoom,
-      now: options.now ?? ((): number => performance.now()),
+      now: () => performance.now(),
       sendLaser: (points, lifted, dt, color, size) => options.sendLaser(points, lifted, dt, color, size),
       sendPing: (x, y) => options.sendPing?.(x, y) ?? false,
       sendTemplate: (change) => options.sendTemplate?.(change) ?? false,
@@ -189,7 +200,7 @@ export class MapView {
     this.note = options.note && options.requestNote
       ? new NoteView({ ...options.note, ...(options.active ? { active: options.active } : {}), ...(options.doc ? { doc: options.doc } : {}) })
       : null;
-    this.initiative = options.initiative ? new InitiativeView({ panel: options.initiative, images: options.images, onFind: (tokenId) => this.findToken(tokenId) }) : null;
+    this.initiative = options.initiative ? new InitiativeView({ panel: options.initiative, images: options.images, onFind: (tokenId) => this.findToken(tokenId), controlled: () => this.moves.overlay().controlled }) : null;
     this.preview = options.statblockPreview ? new StatblockPreviewView(options.statblockPreview) : null;
     options.canvas.dataset.tool = this.shownTool.tool;
     this.bind();
@@ -232,6 +243,8 @@ export class MapView {
   /** The tokens this player controls, from the GM's latest list. */
   setControlled(tokenIds: readonly string[]): void {
     this.moves.setControlled(tokenIds);
+    // Their cards read "You".
+    this.initiative?.update(this.scene);
   }
 
   /** Whether the player is admitted: only then can tokens be dragged and tools send. */

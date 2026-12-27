@@ -40,6 +40,32 @@ export interface MapTemplate {
   kind?: 'template' | 'spell' | 'area';
   /** Atlas's look of the area. */
   effect?: string;
+  /** An area that walls do not stop (Atlas's `walls: false`): the 3D board draws it whole. */
+  uncut?: true;
+  /** An aura's own shape (Atlas's `placeAura`: a stepped square on cells, a ring of hexes), drawn in place of the circle; `start` is the token's middle, `end` on the outline. */
+  auraRings?: ScenePoint[][];
+  /** How much of the area shows, 0 to 1 (Atlas fades a measure in and out): its body and its effect fade with it; whole when absent. */
+  alpha?: number;
+  /**
+   * Its size as a share of its own while it comes and goes (Atlas grows a measure in from 0.9 and shrinks it to 0.96 as
+   * it leaves), scaled about where it starts: its `start` (an aura's token), or `growAbout` when that is elsewhere (a
+   * kept ruler's later legs, which grow about the ruler's first point). Everything of it is drawn so, its label too;
+   * whole when absent.
+   */
+  grow?: number;
+  /** Where it grows about when that is not its `start`: a kept ruler's first point, for its later legs. */
+  growAbout?: ScenePoint;
+}
+
+/** Where `template` grows about (`grow`): its `growAbout`, else its start, as Atlas's measure grows about its first point. */
+export function growPivot(template: Pick<MapTemplate, 'start' | 'growAbout'>): ScenePoint {
+  return template.growAbout ?? template.start;
+}
+
+/** Its `grow` when that is a real size other than whole; null when it is drawn at its own size. */
+export function growOf(template: Pick<MapTemplate, 'grow'>): number | null {
+  const { grow } = template;
+  return typeof grow === 'number' && Number.isFinite(grow) && grow > 0 && grow !== 1 ? grow : null;
 }
 
 const isCoordinate = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) < 1e7;
@@ -59,9 +85,28 @@ export function isTemplateDraft(value: { shape?: unknown; start?: unknown; end?:
   return isTemplateShape(value.shape) && isPoint(value.start) && isPoint(value.end);
 }
 
+/** The area of an aura's outline: its rings, a point in it when an odd number of them wind round it. */
+function outlineArea(rings: ScenePoint[][], origin: ScenePoint): ShapedArea {
+  const contains = (point: { x: number; y: number }): boolean => {
+    let inside = false;
+    for (const ring of rings) {
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const a = ring[i]!;
+        const b = ring[j]!;
+        if ((a.y > point.y) !== (b.y > point.y) && point.x < ((b.x - a.x) * (point.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+      }
+    }
+    return inside;
+  };
+  let reach = 0;
+  for (const ring of rings) for (const corner of ring) reach = Math.max(reach, Math.hypot(corner.x - origin.x, corner.y - origin.y));
+  return { origin, towards: { x: 1, y: 0 }, reach, rings, contains } as unknown as ShapedArea;
+}
+
 /** The area of a template as Atlas shapes it; null for a ruler's leg, and for one without a size. */
-function areaOf(template: Pick<MapTemplate, 'shape' | 'start' | 'end' | 'width' | 'ruler'>, coneAngleRadians: number): ShapedArea | null {
+function areaOf(template: Pick<MapTemplate, 'shape' | 'start' | 'end' | 'width' | 'ruler' | 'auraRings'>, coneAngleRadians: number): ShapedArea | null {
   if (template.ruler) return null;
+  if (template.auraRings) return outlineArea(template.auraRings, template.start);
   return shapedArea(
     { shape: template.shape, points: [template.start, template.end], ...(template.width !== undefined ? { width: template.width } : {}) },
     { coneAngle: (coneAngleRadians * 180) / Math.PI, coneEnd: DEFAULT_CONE_END, lineWidth: template.width ?? 0 },
@@ -82,7 +127,7 @@ export function templateContains(template: MapTemplate, point: ScenePoint, coneA
   if (!area) return toSegment(point, template.start, template.end) <= slack;
   if (area.contains(point)) return true;
   if (!(slack > 0)) return false;
-  if (template.shape === 'circle') return Math.hypot(point.x - template.start.x, point.y - template.start.y) <= area.reach + slack;
+  if (template.shape === 'circle' && !template.auraRings) return Math.hypot(point.x - template.start.x, point.y - template.start.y) <= area.reach + slack;
   // Atlas's own points are untyped in the shared copy.
   const rings = area.rings as ReadonlyArray<readonly ScenePoint[]>;
   return rings.some((ring) => ring.some((corner, index) => toSegment(point, corner, ring[(index + 1) % ring.length]!) <= slack));
@@ -93,6 +138,12 @@ export function templateOutline(template: Pick<MapTemplate, 'shape' | 'start' | 
   if (template.shape === 'circle') return null;
   const ring = areaOf(template, coneAngle)?.rings[0] as readonly ScenePoint[] | undefined;
   return ring ? ring.map((corner) => ({ x: corner.x, y: corner.y })) : null;
+}
+
+/** The rings of a template's area as Atlas shapes it, a circle's too (what an effect is drawn to); null for a ruler's leg and one without a size. */
+export function templateRings(template: Pick<MapTemplate, 'shape' | 'start' | 'end' | 'width' | 'ruler' | 'auraRings'>, coneAngle: number): ScenePoint[][] | null {
+  const rings = areaOf(template, coneAngle)?.rings as ReadonlyArray<readonly ScenePoint[]> | undefined;
+  return rings ? rings.map((ring) => ring.map((corner) => ({ x: corner.x, y: corner.y }))) : null;
 }
 
 /** The two points a template's size is measured between: a line's or cone's length, a circle's radius, a square's side. */

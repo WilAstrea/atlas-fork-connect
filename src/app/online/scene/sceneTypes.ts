@@ -3,7 +3,11 @@
  * player page, so this file imports nothing but a type. Every field is `T | null`, never
  * optional: JSON drops `undefined`, and both sides compare by value.
  */
+import type { PlayerAreaLight } from './sceneAreaLights';
+import type { PlayerCuts } from './sceneCuts';
+import type { PlayerRanges } from './sceneRanges';
 import type { TabletopExtra } from '../../../../packages/atlas-host/src/spellMeasure';
+import type { BoardFogLook, BoardWeather } from './boardTypes';
 
 export interface ScenePoint {
   x: number;
@@ -32,6 +36,10 @@ export interface PlayerMap {
   video?: string;
   /** The liquids of the map, drawn over its image and under the grid and the fog; absent without any, and from an older GM. */
   liquids?: readonly PlayerLiquid[];
+  /** The picture the GM's fog wears (Atlas 0.22's fog look), by asset id; absent for plain fog, and from an older GM. */
+  fogLook?: BoardFogLook;
+  /** The scene's weather (Atlas 0.22), drawn over the map and under the fog; absent for none, under the curtain, and from an older GM. */
+  weather?: BoardWeather;
 }
 
 /** Water, lava or acid on the map (Atlas 0.10): an outline with holes, and the colours Atlas draws it in. */
@@ -164,6 +172,11 @@ export interface PlayerToken {
   rotation: number;
   layer: number;
   image: string | null;
+  /**
+   * A video token's art itself (an asset id), played over its still `image` by a view that can; absent for any other token
+   * and from an older GM. At most `MAX_TOKEN_VIDEOS` distinct videos go in a scene.
+   */
+  video?: string;
   /** Ring colour; null when the token shows no ring. */
   ring: string | null;
   conditions: PlayerCondition[];
@@ -250,6 +263,17 @@ export interface PlayerDrawing {
   stack?: number;
   /** Atlas 0.16: on the map's own layer, under the grid and the tokens; absent: above the tokens. */
   layer?: 'map';
+  /** Atlas 0.19: its line dashed or dotted; absent: whole. */
+  dash?: 'dashed' | 'dotted';
+  /** Atlas 0.19: arrowheads at its end or at both ends (an open line); absent: none. */
+  ends?: 'end' | 'both';
+  /**
+   * Painted on an upright face on Tabletop's 3D board (a wall, a raised shape's side): each point's height above the
+   * floor and the way the face looks on the map (the record's `tabletop` field). Its points are then sent as they are,
+   * one height each; a 2D view draws it as Atlas does, a line along the foot of its face.
+   */
+  /** Flat on a wall's top (`top`, its normal none), or painted on a door's leaf where it stands shut (`door`, the door's id). */
+  wall?: { heights: number[]; normal: ScenePoint; top?: true; door?: string };
 }
 
 export const PLAYER_WIDGET_TYPES = ['counter', 'clock', 'timer'] as const;
@@ -268,7 +292,16 @@ export interface PlayerWidget {
 
 export interface PlayerInitiativeEntry {
   id: string;
-  tokenId: string;
+  /**
+   * The combatant's token. Empty (or absent) for a combatant without one (Atlas 0.18: a player at the table, an enemy added
+   * by name), which carries its `side` and `image` instead: the GM sends an empty id because an older page requires text
+   * there (`entryTokenId` reads both). Always a token's id from an older GM.
+   */
+  tokenId?: string;
+  /**
+   * Always 0 since Atlas 0.18: the players' list shows art only, and initiative numbers, cards dealt and sides' rolls
+   * stay on the GM's screen. The field stays because older pages require a number; the order is the entries' order.
+   */
   initiative: number;
   name: string | null;
   /** Always null since Atlas 0.5; older players still require the field. */
@@ -281,8 +314,12 @@ export interface PlayerInitiativeEntry {
   sitsOut?: true;
   /** The combatant delayed its turn (Atlas 0.9): the window lists it apart, under "Delayed", with no turn. Never sent by sides. Absent from an older GM. */
   delayed?: true;
-  /** The combatant has no number yet (rolled for none, or dealt no card): the window shows a dash. Absent from an older GM, whose page shows the number. */
+  /** The combatant has no number yet: the window shows a dash. Never sent since Atlas 0.18, whose players' list shows no numbers; an older GM's page still reads it. */
   awaiting?: true;
+  /** Only without a `tokenId`: the side it is listed on (a player at the table on `players`, an enemy on `opponents`); a named side is `sideId`. */
+  side?: PlayerSide;
+  /** Only without a `tokenId`: its art, as the id the page loads an image by (a token's `image`); null where it has none or the image is not ready. */
+  image?: string | null;
   /**
    * The named side (not `players` or `opponents`) the list by sides files the combatant under; sent only by sides, and
    * only for a named side. Its token's `side` then reads `opponents`, as an older page knows no other. Absent from an older GM.
@@ -294,8 +331,13 @@ export interface PlayerInitiativeEntry {
 export interface PlayerSideRow {
   id: string;
   name: string;
-  /** This round's roll, where the collection rolls for the order and the side has one. */
+  /** This round's roll. Never sent since Atlas 0.18 (a side's roll stays on the GM's screen); an older GM sends it, and the page does not draw it. */
   roll?: number;
+  /**
+   * Where the collection rolls for the order: the group this side acts in, counted from 0 in the order the sides act.
+   * Sides with an equal roll share a group and act together; the number itself is not told. Absent without rolls and from an older GM (see `roll`).
+   */
+  group?: number;
   /** The side acts now; several can, where their rolls are equal. */
   turn?: true;
 }
@@ -325,6 +367,8 @@ export interface PlayerInitiative {
    * page knows the two built-in sides by `sides` alone (`first` and `active` always read `players` or `opponents`).
    */
   sideList?: PlayerSideRow[];
+  /** The GM switched the turn banner off (Atlas's Turn banner switch): the page names no turn as it moves on. Absent when it is on and from an older GM. */
+  bannerOff?: true;
 }
 
 export const PLAYER_MEASUREMENT_MODES = ['metric', 'abstract'] as const;
@@ -418,6 +462,12 @@ export interface PlayerScene {
   pins?: PlayerPin[];
   /** The image the GM shows players, or null; absent from an older GM. */
   handout?: PlayerHandout | null;
+  /** The GM's range marks players may see (the rings of Ranges, the range check), or null for none; absent from an older GM. `sceneRanges.ts`. */
+  ranges?: PlayerRanges | null;
+  /** Where the GM's walls cut the kept areas players are sent, by area id, for a page without walls; null for none, absent from an older GM or without a Tabletop that tells them. `sceneCuts.ts`. */
+  cuts?: PlayerCuts | null;
+  /** The lights the GM's kept areas give (a light, or a magical darkness), in world pixels, for a page to draw under its fog; null for none, absent from an older GM or without a Tabletop that tells them. `sceneAreaLights.ts`. */
+  areaLights?: PlayerAreaLight[] | null;
 }
 
 export const PLAYER_MEASURE_SHAPES = ['ruler', 'circle', 'cone', 'square', 'line'] as const;
@@ -475,7 +525,7 @@ export type PlayerSceneBody = Omit<PlayerScene, 'fog' | 'drawings'>;
 export const SCENE_RECORD_KEYS = ['tokens', 'fog', 'texts', 'drawings', 'measures'] as const;
 export type SceneRecordKey = typeof SCENE_RECORD_KEYS[number];
 /** Fields replaced as a whole when they differ. */
-export const SCENE_FIELD_KEYS = ['map', 'grid', 'widgets', 'initiative', 'measurement', 'pins', 'handout'] as const;
+export const SCENE_FIELD_KEYS = ['map', 'grid', 'widgets', 'initiative', 'measurement', 'pins', 'handout', 'ranges', 'cuts', 'areaLights'] as const;
 export type SceneFieldKey = typeof SCENE_FIELD_KEYS[number];
 
 export interface ScenePatchBody {

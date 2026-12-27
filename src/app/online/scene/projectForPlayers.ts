@@ -28,13 +28,22 @@ import {
   PLAYER_DIAGONAL_RULES, PLAYER_GRID_LINES, PLAYER_GRID_TYPES, PLAYER_HEX_NUMBERS, PLAYER_MEASUREMENT_MODES, PLAYER_UNIT_TYPES,
   type MapSize, type PlayerCondition, type PlayerSnapGrid, type PlayerGrid, type PlayerMap, type PlayerMeasurement, type PlayerPin, type PlayerScene, type PlayerToken,
 } from './sceneTypes';
-import { SCENE_LIMITS, SCENE_RANGES } from './sceneLimits';
+import { MAX_TOKEN_VIDEOS, SCENE_LIMITS, SCENE_RANGES } from './sceneLimits';
+import { fogLookOf } from './fogLook';
+import { weatherOf } from './weather';
+import { areaLightsFor, type GivenAreaLights } from './sceneAreaLights';
+import { cutsFor, type GivenCuts } from './sceneCuts';
+import { rangesFor, type GivenRanges } from './sceneRanges';
 import { WIDGET_ICON_PATHS } from '../../types/widgetIcons';
 
 /** The part of a `SceneSnapshot` the projection reads; `mapPath` is the GM's own path and is never sent. */
 export type ProjectionInput = Pick<SceneSnapshot, 'background' | 'grid' | 'objects' | 'widgets' | 'initiative' | 'initiativeTrackerOpen' | 'mapPath' | 'lighting'> & {
   /** The map's token settings where the host reads them (a stock Atlas): instance badges and the ring's size. */
   tokenSettings?: Partial<Pick<TokenSettings, 'showInstanceBadges' | 'tokenRingSize'>>;
+  /** Atlas's fog look where the host reads it (a stock Atlas): the picture the fog wears (`fogLookOf`). */
+  fogLook?: unknown;
+  /** Atlas's scene weather where the host reads it (a stock Atlas 0.22): drawn over the map by the 2D page (`weatherOf`). */
+  weather?: unknown;
 };
 
 export interface ProjectionContext {
@@ -74,6 +83,12 @@ export interface ProjectionContext {
   conditions?: readonly ConditionDefinition[];
   /** The image the GM shows players, or null; undefined where the session has no handouts (the field is then left out). */
   handout?: Handout | null;
+  /** What Tabletop's board tells players of the GM's range marks on this map (`rangeMarks`); null for none, undefined where there is no such board (the field is then left out). */
+  ranges?: GivenRanges | null;
+  /** Where Tabletop's board says walls cut the kept areas of this map (`measureCuts`); null for none, undefined where there is no such board (the field is then left out). */
+  cuts?: GivenCuts | null;
+  /** The lights Tabletop's board says the GM's kept areas give on this map (`BoardLook.areaLights`); null for none, undefined where there is no such board (the field is then left out). */
+  areaLights?: GivenAreaLights | null;
   /**
    * The initiative rules of the map's collection, which decide whether the list is by sides before
    * a fight starts (`projectSides`); without them the default rules apply: turn order.
@@ -117,29 +132,37 @@ export function visibleShows(state: Pick<ProjectionInput, 'lighting'>, context: 
   return lighting ? darkCovers(fogShows, lighting) : fogShows;
 }
 
+/** Whether a projection of `state` under `rules` and `lighting` shows players the closed (black) map: the curtain, a closed frame, or a lit scene whose lighting is missing. */
+export function projectsClosed(state: Pick<ProjectionInput, 'lighting'>, rules: Pick<PlayerViewRules, 'curtain'>, lighting: ProjectionContext['lighting']): { curtained: boolean; closed: boolean } {
+  const curtained = rules.curtain === true;
+  return { curtained, closed: curtained || lighting?.closed === true || (state.lighting?.enabled === true && !lighting) };
+}
+
 export function projectForPlayers(state: ProjectionInput, context: ProjectionContext, memo: ProjectionMemo): PlayerScene {
   const objects = state.objects;
   // Raw (finite, positive) size for local coverage checks; the wire gets the clamped value.
   const cellSize = positiveOr(state.grid?.size, DEFAULT_GRID_SIZE);
   // A scene saved lit whose lighting is missing, or whose frame is closed, shows players nothing but the dark map;
   // one Atlas says its lighting hides nothing (an open frame: dynamic lighting off) projects as unlit.
-  const lit = state.lighting?.enabled === true;
   // The curtain (Atlas 0.12's "Hide the map", or Connect's own) shows players black: the closed frame, and no map, grid, widgets, initiative or handout.
-  const curtained = context.rules.curtain === true;
-  const closed = curtained || context.lighting?.closed === true || (lit && !context.lighting);
+  const { curtained, closed } = projectsClosed(state, context.rules, context.lighting);
   const lighting = closed ? closedFrame(context.mapSize) : context.lighting?.open === true ? null : context.lighting ?? null;
   const fogShows = context.coverage.within(context.mapSize);
   const visible: Shows = lighting ? darkCovers(fogShows, lighting) : fogShows;
   const initiativeRules = context.initiativeRules ?? DEFAULT_INITIATIVE_RULES;
   // A token the player window does not show (unseen, or only sensed) is not sent, with its nameplate and bars; nor is
   // one kept beside the map (Atlas 0.9's `offMap`), which is no part of the map.
-  const seen = projectRecord(onMapTokens(objects?.tokens), (token, id) => (lighting && !lighting.seen(id) ? null : projectToken(token, id, context, cellSize)));
-  const initiative = projectInitiative(state, listedTokenIds(seen, objects?.tokens, closed), context.rules, context.resources ?? NO_RESOURCES, initiativeRules, context.resourceShows ?? COLLECTION_SHOWS);
+  // The distinct videos of the tokens sent: a scene sends at most `MAX_TOKEN_VIDEOS` (Atlas plays no more at once).
+  const videos = new Set<string>();
+  const seen = projectRecord(onMapTokens(objects?.tokens), (token, id) => (lighting && !lighting.seen(id) ? null : projectToken(token, id, context, cellSize, videos)));
+  const initiative = projectInitiative(state, listedTokenIds(seen, objects?.tokens, closed), context.rules, context.resources ?? NO_RESOURCES, initiativeRules, context.resourceShows ?? COLLECTION_SHOWS, context.assets);
   const tokens = withTokenLooks(withCombatantSides(seen, initiative, objects?.tokens), state);
   const fog = projectFog(objects?.fog, memo);
+  const measures = projectMeasures((objects as { measures?: unknown } | undefined)?.measures, { closed, seen: (tokenId) => Object.hasOwn(tokens, tokenId) });
+  const measurement = projectMeasurement(context.collectionGrid ?? null, state.grid, context.coneAngle, context.movement?.rules, context.rules, state.initiative?.isActive === true);
   return {
     sceneId: context.sceneId,
-    map: projectMap(curtained ? null : state.background, cellSize, context, curtained ? undefined : (objects as { liquids?: unknown } | undefined)?.liquids),
+    map: projectMap(curtained ? null : state.background, cellSize, context, curtained ? undefined : (objects as { liquids?: unknown } | undefined)?.liquids, curtained ? undefined : state.fogLook, curtained || closed ? undefined : state.weather),
     grid: curtained ? null : projectGrid(state.grid, context.rules),
     tokens,
     // The darkness goes last, over the GM's fog: what the GM erased stays dark where the lighting hides it.
@@ -147,12 +170,18 @@ export function projectForPlayers(state: ProjectionInput, context: ProjectionCon
     texts: closed ? {} : projectTexts(objects?.texts, visible),
     drawings: closed ? {} : projectDrawings(objects?.drawings, visible, memo),
     // Atlas's kept measures (areas, rulers, auras, kept spells and templates), as Atlas's players' picture shows them.
-    measures: projectMeasures((objects as { measures?: unknown } | undefined)?.measures, { closed, seen: (tokenId) => Object.hasOwn(tokens, tokenId) }),
+    measures,
     widgets: curtained ? [] : projectWidgets(state, context.rules),
     initiative: curtained ? null : initiative,
-    measurement: projectMeasurement(context.collectionGrid ?? null, state.grid, context.coneAngle, context.movement?.rules, context.rules, state.initiative?.isActive === true),
+    measurement,
     // Only where the snapshot has pins (a stock Atlas's): an Atlas API's have none, and its stream stays as it was.
     ...(hasPins(objects) ? { pins: closed ? [] : projectPins(objects, visible, cellSize) } : {}),
+    // A mark standing on a token these players are not sent is left out: the wire carries no token to check it by.
+    ...(context.ranges !== undefined ? { ranges: curtained || closed ? null : rangesFor(context.ranges, (id) => Object.hasOwn(tokens, id)) } : {}),
+    // Only for an area these players are sent, and one that walls stop.
+    ...(context.cuts !== undefined ? { cuts: curtained || closed ? null : cutsFor(context.cuts, measures) } : {}),
+    // A lit scene's, where players see the light's place: the darkness over them hides the rest (and Atlas's own reveal already counts these lights).
+    ...(context.areaLights !== undefined ? { areaLights: curtained || closed ? null : areaLightsFor(context.areaLights, state.lighting?.enabled === true, { unitDistance: measurement.unitDistance, cellSize }, (x, y) => visible.shows({ x, y, width: 0, height: 0 })) } : {}),
     ...(context.handout !== undefined ? { handout: context.handout && !curtained ? { asset: context.assets.idFor(context.handout.path), title: context.handout.title } : null } : {}),
   };
 }
@@ -267,13 +296,17 @@ function darkCovers(fog: Shows, lighting: LightingFrame): Shows {
   return { shows: (bounds) => lighting.shows(bounds) && fog.shows(bounds), showsSome: (bounds) => (fog.showsSome ?? fog.shows)(bounds) };
 }
 
-function projectMap(background: string | null, cellSize: number, context: ProjectionContext, liquidRecord: unknown): PlayerMap {
+function projectMap(background: string | null, cellSize: number, context: ProjectionContext, liquidRecord: unknown, fogLook?: unknown, weather?: unknown): PlayerMap {
   const width = finiteOr(context.mapSize.width, 0, SCENE_RANGES.mapSize);
   const height = finiteOr(context.mapSize.height, 0, SCENE_RANGES.mapSize);
   // Only an image Atlas turned or shifted needs its place sent; one that fills its world rect is drawn as ever.
   const matrix = background === null ? null : mapMatrix(context.mapAlignment ?? null, { width, height });
   const liquids = projectLiquids(liquidRecord);
   const video = background === null ? null : context.assets.videoIdFor?.(background) ?? null;
+  // The picture the fog wears, by asset id: plain fog until the file has one.
+  const fogPicture = fogLookOf(fogLook, context.assets);
+  // The weather, as Atlas reads it: none for anything that is no weather.
+  const sky = weatherOf(weather);
   return {
     asset: context.assets.idFor(background),
     ...(video !== null ? { video } : {}),
@@ -282,6 +315,8 @@ function projectMap(background: string | null, cellSize: number, context: Projec
     cellSize: positiveOr(cellSize, DEFAULT_GRID_SIZE, SCENE_RANGES.cellSize),
     ...(matrix ? { matrix } : {}),
     ...(liquids.length > 0 ? { liquids } : {}),
+    ...(fogPicture ? { fogLook: fogPicture } : {}),
+    ...(sky ? { weather: sky } : {}),
   };
 }
 
@@ -363,7 +398,15 @@ export function snapGridOfState(grid: GridState | null): PlayerSnapGrid | null {
   return { type: grid.type ?? 'square', size: grid.size, offsetX: grid.offsetX ?? 0, offsetY: grid.offsetY ?? 0 };
 }
 
-function projectToken(token: TokenEntity, id: string, context: ProjectionContext, cellSize: number): PlayerToken | null {
+/** A video token's video, beside its still (`image`): sent once it is hashed, for at most `MAX_TOKEN_VIDEOS` distinct videos in a scene. */
+function tokenVideo(path: unknown, assets: ProjectionContext['assets'], videos: Set<string>): { video?: string } {
+  const id = typeof path === 'string' ? assets.videoIdFor?.(path) ?? null : null;
+  if (id === null || (!videos.has(id) && videos.size >= MAX_TOKEN_VIDEOS)) return {};
+  videos.add(id);
+  return { video: id };
+}
+
+function projectToken(token: TokenEntity, id: string, context: ProjectionContext, cellSize: number, videos: Set<string>): PlayerToken | null {
   // The cell players draw a token's size with: the wire's grid size and map cell size, both clamped to this range.
   const wireCell = positiveOr(cellSize, DEFAULT_GRID_SIZE, SCENE_RANGES.cellSize);
   // Any truthy value hides, as in the local window (`playerSafeFrame`, `PlayerInitiativePanel`).
@@ -390,6 +433,7 @@ function projectToken(token: TokenEntity, id: string, context: ProjectionContext
     rotation: finiteOr(token.rotation, 0),
     layer: finiteOr(token.layer, 0),
     image: context.assets.idFor(token.imagePath),
+    ...tokenVideo(token.imagePath, context.assets, videos),
     ring: token.showRing === false ? null : textOr(token.ringColor, DEFAULT_RING),
     conditions: character ? projectConditions(token, context.conditions ?? []) : [],
     name: character && rules.showTokenNameplates ? displayName(character) : null,

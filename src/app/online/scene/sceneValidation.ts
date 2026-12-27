@@ -9,6 +9,7 @@ import {
   PLAYER_MEASUREMENT_MODES, PLAYER_MEASURE_EFFECTS, PLAYER_MEASURE_SHAPES, PLAYER_SIDES, PLAYER_TEXT_ALIGNS, PLAYER_UNIT_TYPES, PLAYER_WIDGET_TYPES,
   SCENE_FIELD_KEYS, SCENE_RECORD_KEYS, type SceneFieldKey, type SceneRecordKey,
 } from './sceneTypes';
+import { BOARD_FOG_TILE_SCALES } from './boardTypes';
 import { MAX_UNIT_NAME } from '../../../../packages/atlas-shared/src/index';
 import { SCENE_LIMITS, SCENE_RANGES } from './sceneLimits';
 import { SIDE_LIMITS } from './initiativeSides';
@@ -161,10 +162,25 @@ function isLiquids(value: unknown): boolean {
   return points <= LIQUID_LIMITS.totalPoints;
 }
 
+/** The fog's picture: an id and a fit, a scale only for a tiled one and within Atlas's limits, nothing else (`BoardFogLook`). */
+export function isFogLook(value: unknown): boolean {
+  return isFields(value) && isSceneId(value.picture) && (value.fit === 'stretch' || value.fit === 'tile')
+    && Object.keys(value).length === (value.scale === undefined ? 2 : 3)
+    && (value.scale === undefined || (value.fit === 'tile' && isNumber(value.scale) && value.scale >= BOARD_FOG_TILE_SCALES.min && value.scale <= BOARD_FOG_TILE_SCALES.max));
+}
+
+/**
+ * The weather: its four fields and nothing else, a kind of at most a short id (one this page does not know reads as none, as Atlas reads it:
+ * a newer Connect's kind must not cost the whole scene or board), and numbers that are numbers (brought into range by the reader, as Atlas's own).
+ */
+export const isWeather = (value: unknown): boolean => isFields(value) && Object.keys(value).length === 4
+  && typeof value.kind === 'string' && value.kind.length >= 1 && value.kind.length <= 20
+  && isNumber(value.direction) && isNumber(value.speed) && isNumber(value.density);
+
 function isPlayerMap(value: unknown): boolean {
   return isFields(value) && nullable(isString)(value.asset) && inRange(SCENE_RANGES.mapSize)(value.width)
     && inRange(SCENE_RANGES.mapSize)(value.height) && inRange(SCENE_RANGES.cellSize)(value.cellSize) && optional(isMapMatrix)(value.matrix)
-    && optional(isLiquids)(value.liquids) && optional(isAssetId)(value.video);
+    && optional(isLiquids)(value.liquids) && optional(isAssetId)(value.video) && optional(isFogLook)(value.fogLook) && optional(isWeather)(value.weather);
 }
 
 function isPlayerGrid(value: unknown): boolean {
@@ -185,6 +201,7 @@ function isPlayerToken(value: unknown): boolean {
     && optional(isResources)(value.resources) && optional(isWheels)(value.wheels) && optional(isBoolean)(value.downed) && optional(oneOf(PLAYER_SIDES))(value.side)
     && optional((n: unknown) => Number.isInteger(n) && inRange(SCENE_RANGES.instance)(n))(value.instance)
     && optional(inRange(SCENE_RANGES.ringScale))(value.ringScale) && optional(isPlayerMini)(value.mini)
+    && optional(isAssetId)(value.video)
     && optional(inRange(SCENE_RANGES.elevation))(value.elevation) && optional(isSpeed)(value.speed);
 }
 
@@ -231,7 +248,20 @@ function isPlayerDrawing(value: unknown): boolean {
     && (value.holes === undefined || (Array.isArray(value.holes) && value.holes.length <= SCENE_LIMITS.holes && value.holes.every((ring) => isPoints(ring, 3))))
     && (value.rotation === undefined || isNumber(value.rotation))
     && (value.layer === undefined || value.layer === 'map')
-    && (value.stack === undefined || isNumber(value.stack));
+    && (value.stack === undefined || isNumber(value.stack))
+    && (value.dash === undefined || value.dash === 'dashed' || value.dash === 'dotted')
+    && (value.ends === undefined || value.ends === 'end' || value.ends === 'both')
+    && (value.wall === undefined || isWall(value.wall, value.points));
+}
+
+/** A drawing painted on an upright face on Tabletop's board: a height for each of its points, and a normal that has a length. */
+function isWall(value: unknown, points: unknown): boolean {
+  if (!isFields(value) || !Array.isArray(points) || !Array.isArray(value.heights) || value.heights.length !== points.length) return false;
+  if (!value.heights.every(isNumber) || !isFields(value.normal) || !isNumber(value.normal.x) || !isNumber(value.normal.y)) return false;
+  if (value.door !== undefined && !isText(value.door, SCENE_LIMITS.idLength)) return false;
+  // Flat on a wall's top: no face to look out of.
+  if (value.top !== undefined) return value.top === true && value.door === undefined;
+  return Math.hypot(value.normal.x, value.normal.y) > 1e-6;
 }
 
 function isPlayerWidget(value: unknown): boolean {
@@ -244,15 +274,18 @@ function isPlayerWidgets(value: unknown): boolean {
 }
 
 function isInitiativeEntry(value: unknown): boolean {
-  return isFields(value) && isText(value.id, SCENE_LIMITS.idLength) && isText(value.tokenId, SCENE_LIMITS.idLength)
+  return isFields(value) && isText(value.id, SCENE_LIMITS.idLength) && optional((id: unknown) => isText(id, SCENE_LIMITS.idLength))(value.tokenId)
     && isNumber(value.initiative) && nullable(isString)(value.name) && optional(nullable(isLegacyBar))(value.hp)
     && optional(nullable(isUnit))(value.hpShare) && isBoolean(value.isActive) && optional((flag) => flag === true)(value.sitsOut)
     && optional((flag) => flag === true)(value.delayed) && optional((flag) => flag === true)(value.awaiting)
-    && optional((id) => isText(id, SIDE_LIMITS.idLength) && id !== '')(value.sideId);
+    && optional((id) => isText(id, SIDE_LIMITS.idLength) && id !== '')(value.sideId)
+    // Atlas 0.18's combatants without a token: the side they are listed on and the id of their art, absent from an older GM.
+    && optional(oneOf(PLAYER_SIDES))(value.side) && optional(nullable((image: unknown) => isText(image, SCENE_LIMITS.idLength)))(value.image);
 }
 function isSideRow(value: unknown): boolean {
   return isFields(value) && isText(value.id, SIDE_LIMITS.idLength) && value.id !== '' && isText(value.name, SIDE_LIMITS.nameLength) && value.name !== ''
-    && optional(isNumber)(value.roll) && optional((flag) => flag === true)(value.turn);
+    && optional(isNumber)(value.roll) && optional((group: unknown) => typeof group === 'number' && Number.isInteger(group) && group >= 0 && group <= SIDE_LIMITS.sides)(value.group)
+    && optional((flag) => flag === true)(value.turn);
 }
 function isSideList(value: unknown): boolean {
   return Array.isArray(value) && value.length <= SIDE_LIMITS.sides && value.every((row) => isSideRow(row))
@@ -264,7 +297,8 @@ function isPlayerSides(value: unknown): boolean {
 function isPlayerInitiative(value: unknown): boolean {
   return isFields(value) && isNumber(value.round) && isBoolean(value.active) && Array.isArray(value.entries)
     && value.entries.length <= SCENE_LIMITS.initiativeEntries && value.entries.every((entry) => isInitiativeEntry(entry))
-    && optional(isPlayerSides)(value.sides) && optional(isSideList)(value.sideList) && (value.sideList === undefined || value.sides !== undefined);
+    && optional(isPlayerSides)(value.sides) && optional(isSideList)(value.sideList) && (value.sideList === undefined || value.sides !== undefined)
+    && optional((flag) => flag === true)(value.bannerOff);
 }
 
 function isRecordOf(value: unknown, check: Check): boolean {
@@ -326,6 +360,12 @@ const FIELD_CHECKS: Record<SceneFieldKey, Check> = {
   measurement: isPlayerMeasurement,
   pins: isPlayerPins,
   handout: nullable(isPlayerHandout),
+  // Never refuses a scene: malformed marks are left out by the reader (`readRanges`), the scene beside them still reads.
+  ranges: () => true,
+  // The same: `readCuts` leaves a malformed area out.
+  cuts: () => true,
+  // The same: `readAreaLights` leaves a malformed light out.
+  areaLights: () => true,
 };
 /** A measure's `tabletop` field: one `readExtra` reads, of a bounded size, its rules and words well formed. */
 function isMeasureExtra(value: unknown): boolean {
@@ -360,7 +400,7 @@ const RECORD_CHECKS: Record<SceneRecordKey, Check> = {
 export function isPlayerSceneBody(value: unknown): boolean {
   return isFields(value) && isSceneId(value.sceneId)
     // An older GM sends no measurement; the mirror fills it in.
-    && SCENE_FIELD_KEYS.every((key) => (Object.hasOwn(value, key) ? FIELD_CHECKS[key](value[key]) : key === 'measurement' || key === 'pins' || key === 'handout'))
+    && SCENE_FIELD_KEYS.every((key) => (Object.hasOwn(value, key) ? FIELD_CHECKS[key](value[key]) : key === 'measurement' || key === 'pins' || key === 'handout' || key === 'ranges' || key === 'cuts' || key === 'areaLights'))
     && isRecordOf(value.tokens, isPlayerToken) && isRecordOf(value.texts, isPlayerText)
     // Absent from a body made before measures were sent: the mirror then has none.
     && optional((measures: unknown) => isRecordOf(measures, isPlayerMeasure))(value.measures);
