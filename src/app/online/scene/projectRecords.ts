@@ -8,9 +8,10 @@ import { finiteOr, finiteOrNull, oneOf, positiveOr, positiveOrNull, textOr, text
 import type { Shows } from './FogCoverage';
 import { DEFAULT_FONT_SIZE, drawingBounds, textBounds } from './objectBounds';
 import {
-  PLAYER_DRAWING_TYPES, PLAYER_TEXT_ALIGNS, type PlayerDrawing, type PlayerFogOp, type PlayerText,
+  PLAYER_DRAWING_TYPES, PLAYER_TEXT_ALIGNS, type PlayerDrawing, type PlayerFogOp, type PlayerText, type ScenePoint,
 } from './sceneTypes';
 import { SCENE_LIMITS, SCENE_RANGES } from './sceneLimits';
+import { pieceHeights } from './wallPieces';
 import { isSceneId } from './sceneValidation';
 import { finitePoints, wirePoints } from './simplifyPoints';
 import { annotationOrder } from '../../../../packages/atlas-shared/src/index';
@@ -168,9 +169,50 @@ export function projectTexts(texts: Readonly<Record<string, TextElement>> | unde
   return projectRecord(texts, (text) => (hiddenFromPlayers(text) ? null : projectText(text, visible)));
 }
 
+/**
+ * A drawing Tabletop's board painted on an upright face: its points, unsimplified (each has its height), at most as many
+ * as a drawing may send (an even pick, its last kept), with their heights and the face's normal; null for any other, or
+ * one whose heights no longer fit its points and cannot be made to (Atlas's own tools changed them), which goes as any drawing
+ * does; a piece Atlas's eraser cut from one has its heights worked out again (`wallPieces.ts`).
+ */
+function wallDrawing(stroke: DrawingStroke): { points: ScenePoint[]; wall: NonNullable<PlayerDrawing['wall']> } | null {
+  const raw = (stroke as { tabletop?: unknown }).tabletop;
+  if (typeof raw !== 'object' || raw === null) return null;
+  const { normal } = raw as { heights?: unknown; normal?: unknown };
+  const rawHeights = (raw as { heights?: unknown }).heights;
+  const points = finitePoints(stroke.points);
+  if (!Array.isArray(stroke.points) || points.length !== stroke.points.length || points.length === 0) return null;
+  if (!Array.isArray(rawHeights) || !rawHeights.every((h) => typeof h === 'number' && Number.isFinite(h))) return null;
+  let heights: number[] = rawHeights as number[];
+  // Heights that no longer fit the points: a piece Atlas's eraser cut from the drawing, put back on its wall (`wallPieces.ts`).
+  if (heights.length !== points.length) {
+    const piece = (raw as { top?: unknown }).top === true ? null : pieceHeights(points, raw, heights);
+    if (!piece) return null;
+    heights = piece;
+  }
+  const step = Math.max(1, Math.ceil(points.length / SCENE_LIMITS.points));
+  const picked = points.map((_, index) => index).filter((index) => index % step === 0 || index === points.length - 1);
+  const tenth = (value: number): number => Math.round(value * 10) / 10;
+  const placed = picked.map((index) => ({ x: tenth(points[index]!.x), y: tenth(points[index]!.y) }));
+  const lifted = picked.map((index) => tenth(heights[index]!));
+  // Flat on a wall's top, at its height: no face.
+  if ((raw as { top?: unknown }).top === true) return { points: placed, wall: { heights: lifted, normal: { x: 0, y: 0 }, top: true } };
+  const n = normal as { x?: unknown; y?: unknown } | null;
+  if (typeof n !== 'object' || n === null || typeof n.x !== 'number' || typeof n.y !== 'number' || !Number.isFinite(n.x) || !Number.isFinite(n.y)) return null;
+  const length = Math.hypot(n.x, n.y);
+  if (!(length > 1e-6)) return null;
+  // Painted on a door's leaf: the door it turns with.
+  const door = (raw as { door?: unknown }).door;
+  return {
+    points: placed,
+    wall: { heights: lifted, normal: { x: n.x / length, y: n.y / length }, ...(typeof door === 'string' && door !== '' && door.length <= SCENE_LIMITS.idLength && { door }) },
+  };
+}
+
 /** A drawing's shape with its points simplified; null without points. Fog is checked by the caller. */
 export function projectDrawingShape(stroke: DrawingStroke): PlayerDrawing | null {
-  const points = wirePoints(stroke.points);
+  const onWall = wallDrawing(stroke);
+  const points = onWall ? onWall.points : wirePoints(stroke.points);
   if (points.length === 0) return null;
   const type = oneOf(PLAYER_DRAWING_TYPES, stroke.type, 'pen');
   // Atlas 0.16: a closed drawing (it ends where it began) may be filled, with holes; its line may be none (width 0).
@@ -181,6 +223,7 @@ export function projectDrawingShape(stroke: DrawingStroke): PlayerDrawing | null
   const fill = closed && (record.fill === 'solid' || record.fill === 'soft') ? record.fill : undefined;
   const holes = fill && Array.isArray(record.holes) ? record.holes.slice(0, SCENE_LIMITS.holes).map((ring) => wirePoints(Array.isArray(ring) ? ring : [])).filter((ring) => ring.length >= 3) : [];
   const rotation = type === 'icon' ? finiteOr(record.rotation, 0) : 0;
+  const { dash, ends } = stroke as { dash?: unknown; ends?: unknown };
   return {
     type,
     order: finiteOr(stroke.timestamp, 0),
@@ -193,6 +236,9 @@ export function projectDrawingShape(stroke: DrawingStroke): PlayerDrawing | null
     ...(holes.length > 0 ? { holes } : {}),
     ...(rotation !== 0 ? { rotation: ((rotation % 360) + 360) % 360 } : {}),
     ...((stroke as { layer?: unknown }).layer === 'map' ? { layer: 'map' as const } : {}),
+    ...(type !== 'icon' && (dash === 'dashed' || dash === 'dotted') ? { dash } : {}),
+    ...(!closed && type !== 'icon' && (ends === 'end' || ends === 'both') ? { ends } : {}),
+    ...(onWall ? { wall: onWall.wall } : {}),
   };
 }
 

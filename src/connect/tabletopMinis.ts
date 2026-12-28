@@ -11,6 +11,9 @@ import { pairingNotice } from '../../packages/atlas-host/src/index';
 import { FUSION_PROTOCOL } from '../app/online/scene/boardTypes';
 import type { MiniPlacement } from '../app/online/scene/projectForPlayers';
 import type { BoardPose, BoardSource, MiniSource } from '../app/online/scene/sceneSources';
+import type { GivenCuts } from '../app/online/scene/sceneCuts';
+import type { GivenRanges } from '../app/online/scene/sceneRanges';
+import { readToldView } from '../app/online/scene/sceneToldView';
 import type { MiniPainter } from '../app/online/view/minis/miniLayer';
 import type { BoardLook, GmCutscene } from '../app/online/scene/sceneContracts';
 import { isBoardCutscene, isCutsceneKeyName } from '../app/online/scene/boardValidation';
@@ -203,6 +206,30 @@ function boardApi(app: App, notify?: PairingNotify): TabletopBoardApi | null {
     && camera && typeof camera.camera === 'function' && typeof camera.onChange === 'function' ? api as TabletopBoardApi : null;
 }
 
+/** What Tabletop tells players of the GM's range marks (`api.rangeMarks`), when it has the shape Connect reads. */
+interface RangeMarksApi {
+  marks(mapPath: string): unknown;
+  onChange(listener: () => void): () => void;
+}
+
+function rangeMarksApi(api: TabletopBoardApi | null): RangeMarksApi | null {
+  const source = (api as { rangeMarks?: Partial<RangeMarksApi> } | null)?.rangeMarks;
+  return source && typeof source.marks === 'function' && typeof source.onChange === 'function' ? source as RangeMarksApi : null;
+}
+
+/** Where Tabletop says walls cut the kept areas (`api.measureCuts`), when it has the shape Connect reads. */
+interface MeasureCutsApi {
+  cuts(mapPath: string): unknown;
+  /** The cuts with the view of the map they were made on (optional: an older Tabletop has only `cuts`). */
+  told?(mapPath: string): unknown;
+  onChange(listener: () => void): () => void;
+}
+
+function measureCutsApi(api: TabletopBoardApi | null): MeasureCutsApi | null {
+  const source = (api as { measureCuts?: Partial<MeasureCutsApi> } | null)?.measureCuts;
+  return source && typeof source.cuts === 'function' && typeof source.onChange === 'function' ? source as MeasureCutsApi : null;
+}
+
 /** Tabletop's running cutscene (`api.cutscene`), when it has the shape Connect reads. */
 interface CutsceneApi {
   current(): unknown;
@@ -258,6 +285,10 @@ export function tabletopBoard(app: App, notify?: PairingNotify): TabletopBoard {
   const cameraListeners = new Set<() => void>();
   const cutsceneListeners = new Set<() => void>();
   const cutsceneCameraListeners = new Set<() => void>();
+  const rangeListeners = new Set<() => void>();
+  const cutListeners = new Set<() => void>();
+  let rangeMarks: RangeMarksApi | null = null;
+  let measureCuts: MeasureCutsApi | null = null;
   let api: TabletopBoardApi | null = null;
   let cutscenes: CutsceneApi | null = null;
   /** The session handed over, and Tabletop's release of it. */
@@ -292,6 +323,8 @@ export function tabletopBoard(app: App, notify?: PairingNotify): TabletopBoard {
     for (const stop of stops.splice(0)) stop();
     api = next;
     cutscenes = null;
+    rangeMarks = null;
+    measureCuts = null;
     if (api) {
       try {
         stops = [api.onBoardChange(() => emit()), api.gmCamera.onChange(() => emitTo(cameraListeners))];
@@ -309,8 +342,28 @@ export function tabletopBoard(app: App, notify?: PairingNotify): TabletopBoard {
         console.warn('[Atlas VTT Connect] Could not follow the Tabletop cutscene:', error);
       }
     }
+    const marks = api ? rangeMarksApi(api) : null;
+    if (marks) {
+      try {
+        stops.push(marks.onChange(() => emitTo(rangeListeners)));
+        rangeMarks = marks;
+      } catch (error) {
+        console.warn('[Atlas VTT Connect] Could not follow the Tabletop range marks:', error);
+      }
+    }
+    const cuts = api ? measureCutsApi(api) : null;
+    if (cuts) {
+      try {
+        stops.push(cuts.onChange(() => emitTo(cutListeners)));
+        measureCuts = cuts;
+      } catch (error) {
+        console.warn('[Atlas VTT Connect] Could not follow the Tabletop measure cuts:', error);
+      }
+    }
     handOver();
     emit();
+    emitTo(rangeListeners);
+    emitTo(cutListeners);
     // A run that was going when Tabletop went away or came back is over or new: the sender reads it again.
     emitTo(cutsceneListeners);
   };
@@ -369,6 +422,44 @@ export function tabletopBoard(app: App, notify?: PairingNotify): TabletopBoard {
         return null;
       }
     },
+    rangeMarks: (mapPath) => {
+      if (!rangeMarks) return null;
+      try {
+        const given = rangeMarks.marks(mapPath) as Partial<GivenRanges> | null;
+        if (!given || typeof given !== 'object') return null;
+        const ids = (value: unknown): string[] => (Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []);
+        const view = readToldView(given.view);
+        return { state: given.state, rings: ids(given.rings), check: ids(given.check), ...(typeof given.color === 'string' ? { color: given.color } : {}), ...(view ? { view } : {}) };
+      } catch (error) {
+        console.warn('[Atlas VTT Connect] Could not read the Tabletop range marks:', error);
+        return null;
+      }
+    },
+    measureCuts: (mapPath) => {
+      if (!measureCuts) return null;
+      try {
+        const isCuts = (value: unknown): value is GivenCuts => typeof value === 'object' && value !== null && !Array.isArray(value);
+        // A Tabletop that tells the view gives the cuts with it; an older one gives the cuts for the map's path alone.
+        if (typeof measureCuts.told === 'function') {
+          const told = measureCuts.told(mapPath) as { cuts?: unknown; view?: unknown } | null;
+          const view = readToldView(told?.view);
+          return told && isCuts(told.cuts) ? { cuts: told.cuts, ...(view ? { view } : {}) } : null;
+        }
+        const given = measureCuts.cuts(mapPath);
+        return isCuts(given) ? { cuts: given } : null;
+      } catch (error) {
+        console.warn('[Atlas VTT Connect] Could not read the Tabletop measure cuts:', error);
+        return null;
+      }
+    },
+    subscribeCuts: (listener) => {
+      cutListeners.add(listener);
+      return () => { cutListeners.delete(listener); };
+    },
+    subscribeRanges: (listener) => {
+      rangeListeners.add(listener);
+      return () => { rangeListeners.delete(listener); };
+    },
     subscribeCutscene: (listener) => {
       cutsceneListeners.add(listener);
       return () => { cutsceneListeners.delete(listener); };
@@ -399,6 +490,10 @@ export function tabletopBoard(app: App, notify?: PairingNotify): TabletopBoard {
       cameraListeners.clear();
       cutsceneListeners.clear();
       cutsceneCameraListeners.clear();
+      rangeListeners.clear();
+      cutListeners.clear();
+      rangeMarks = null;
+      measureCuts = null;
     },
   };
 }

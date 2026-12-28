@@ -12,7 +12,7 @@
  * `scenes`, `bundles` and `collections` (sharing notes and maps, per-collection rules).
  */
 import { tabletopBoardViews } from './tabletopMinis';
-import { backgroundOfLevel, levelHeld, objectsOnLevel, shownLevel } from './stockLevels';
+import { backgroundOfLevel, hasLevels, levelHeld, objectsOnLevel, shownLevel } from './stockLevels';
 import { effectiveAlignment } from '../app/online/scene/mapPlacement';
 import { normalizePath, TFile, type App, type Plugin } from 'obsidian';
 import type {
@@ -24,6 +24,7 @@ import { atlasMapSize, playerVisibilityApi } from '../../packages/atlas-host/src
 import { onlineSessionStore } from '../app/online/onlineSessionStore';
 import { stockDiceApi } from './stockDice/stockDice';
 import { stockMapRules, stockMovement } from './stockRules';
+import { StockPresets } from './stockPresets';
 import { stockMeasuresApi } from './stockMeasures';
 import { fileMemory, PartyLinks, type LibraryToken } from './stockParty/partyLinks';
 import { partyScenes, SavedSceneTokens } from './stockParty/savedScene';
@@ -32,6 +33,7 @@ import { claimHostWhileHosting } from './hostClaim';
 import { stockLasersApi } from './stockLasers/stockLasers';
 import { stockTokensApi } from './stockTokens/stockTokens';
 import { stockUi } from './stockUi/stockUi';
+import { withSettingsCompat } from './settingsCompat';
 
 export const STOCK_API_VERSION = '1.0.0';
 
@@ -65,6 +67,10 @@ interface StockSceneState {
   lighting: SceneSnapshot['lighting'];
   /** The map's token settings: instance badges and the ring's size reach players from here. */
   tokenSettings?: Partial<TokenSettings>;
+  /** Atlas 0.22's scene weather (`readSceneWeather` reads it); an older Atlas has none. */
+  weather?: unknown;
+  /** Atlas 0.22's fog look (`FogLook`: plain, or a picture of the vault); an older Atlas has none. */
+  fogLook?: unknown;
   remoteView?: unknown;
 }
 interface StockViewport {
@@ -110,7 +116,7 @@ interface StockSettings {
   getDiceDisplay(): AtlasSettingsView['diceDisplay'];
   getLocalPlayerViewSettings(): Record<string, unknown>;
   /** What the initiative tracker does as the turn moves on (`movesOnTurn`: players move only on their turn); absent on an Atlas without it. */
-  initiativeTurnOptions?(): { movesOnTurn?: unknown };
+  initiativeTurnOptions?(): { movesOnTurn?: unknown; banner?: unknown };
   /** Atlas 0.15: when a dragged token shows its distance (`always`, `combat`, `never`); absent on an older Atlas. */
   getDragDistance?(): unknown;
   /** Whether an experimental feature is switched on (`dynamicLighting`); absent on an Atlas without them. */
@@ -142,7 +148,8 @@ function isStockPlugin(plugin: unknown): plugin is StockPlugin & Plugin {
 /** Whether `plugin` is a stock Atlas whose internals this shim can read (it has no API of its own). */
 export function canShimStockAtlas(plugin: unknown): boolean {
   if (!isStockPlugin(plugin)) return false;
-  const { presentedScene, settingsService } = plugin;
+  const { presentedScene } = plugin;
+  const settingsService = isObj(plugin.settingsService) ? withSettingsCompat(plugin.settingsService) : undefined;
   return isObj(presentedScene) && typeof presentedScene.get === 'function' && typeof presentedScene.onChange === 'function' && typeof presentedScene.showElsewhere === 'function'
     && isObj(settingsService) && typeof settingsService.getLocalPlayerViewSettings === 'function' && typeof settingsService.onChange === 'function';
 }
@@ -229,6 +236,12 @@ function snapshot(view: StockView, presented: StockPresentedScene | null, level?
     initiativeTrackerOpen: state.initiativeTrackerOpen,
     lighting: state.lighting,
     ...(state.tokenSettings ? { tokenSettings: state.tokenSettings } : {}),
+    // The scene's weather, for Tabletop's board players (`projectBoard`); the stores keep it by reference.
+    ...(state.weather ? { weather: state.weather } : {}),
+    // The fog's picture, for Tabletop's board players (`projectBoard`): the vault path stays here, players get an asset id.
+    ...(state.fogLook ? { fogLook: state.fogLook } : {}),
+    // The levels besides the one shown, for what players are shown through its openings (`projectBelow`): the records of every level, by reference; the tokens of the levels below never go as they are.
+    ...(hasLevels(state.levels) ? { levelStack: Object.freeze({ levels: state.levels, viewed: shownLevel(state.levels, viewed), surfaces: (state.objects as { levelSurfaces?: unknown }).levelSurfaces, tokens: state.objects.tokens }) } : {}),
   });
 }
 
@@ -247,13 +260,15 @@ function camera(view: StockView): ViewCamera | null {
 function snapshotSlice(view: StockView, presented: StockPresentedScene | null): readonly unknown[] {
   const s = view.atlasStore.getState();
   return [snapshotTabId(view, presented), s.mapPath, s.mapLoaded, s.isMapLoading, s.background, s.grid, s.objects.tokens, s.objects.texts, s.objects.drawings, (s.objects as { pins?: unknown }).pins,
-    s.objects.fog, s.widgetSettings, s.widgetValues, s.initiative, s.initiativeTrackerOpen, s.lighting, s.tokenSettings,
+    s.objects.fog, s.widgetSettings, s.widgetValues, s.initiative, s.initiativeTrackerOpen, s.lighting, s.tokenSettings, s.weather, s.fogLook,
     // Walls and lights: Tabletop's 3D board shows players doors opening and lights.
     (s.objects as { walls?: unknown }).walls, (s.objects as { lights?: unknown }).lights,
     // Atlas 0.14's rooms, whose outline stands as walls.
     (s.objects as { rooms?: unknown }).rooms,
     // Atlas 0.10's water, lava and acid: map art players are sent.
     (s.objects as { liquids?: unknown }).liquids,
+    // The zones' light and the level surfaces: Tabletop's 3D board shows players their light and the openings.
+    (s.objects as { lightZones?: unknown }).lightZones, (s.objects as { levelSurfaces?: unknown }).levelSurfaces,
     s.levels, s.viewedLevel, s.levelAlignments];
 }
 
@@ -280,7 +295,7 @@ function defaultRules(): MapRules {
 }
 
 /** The initiative tracker's turn options, read as they are; none where this Atlas keeps no such setting or it cannot be read. */
-function turnOptions(service: StockSettings): { movesOnTurn?: unknown } {
+function turnOptions(service: StockSettings): { movesOnTurn?: unknown; banner?: unknown } {
   try {
     const options = service.initiativeTurnOptions?.();
     return isObj(options) ? options : {};
@@ -299,11 +314,13 @@ function settingsView(service: StockSettings): AtlasSettingsView {
     diceDisplay: service.getDiceDisplay(),
     // Stock 0.7 has no `showGrid` rule: players see the grid as the GM set it (the scene's own `visible` still hides it).
     // `showDiceRolls` is no rule of the API's: it says whether the GM's rolls are shared with players, as Atlas's own online play reads it.
-    // `movesOnTurn` is none either: whether players may move a token only while it has the turn.
+    // `movesOnTurn` is none either: whether players may move a token only while it has the turn. Nor is `turnBanner`: the tracker's Turn banner switch.
     playerView: {
       ...Object.fromEntries(PLAYER_VIEW_KEYS.map((key) => [key, key === 'showGrid' ? player[key] !== false : player[key] === true])),
       showDiceRolls: player.showDiceRolls === true,
       movesOnTurn: turnOptions(service).movesOnTurn === true,
+      // Atlas's Turn banner switch, on unless Atlas says it is off (as Atlas Online reads it): players' pages name the turns as it moves on.
+      turnBanner: turnOptions(service).banner !== false,
       // Atlas 0.15: when a dragged token shows its distance; players' rulers follow it.
       dragDistance: readDragDistance(typeof service.getDragDistance === 'function' ? service.getDragDistance() : undefined),
     } as unknown as AtlasSettingsView['playerView'],
@@ -701,7 +718,7 @@ export function stockAtlasApi(app: App, atlasPlugin: StockPlugin): AtlasApi {
       const disposers = new Set<Disposer>();
       const events = new Events();
       const presented = atlasPlugin.presentedScene as StockPresentedScene;
-      const service = atlasPlugin.settingsService as StockSettings;
+      const service = withSettingsCompat(atlasPlugin.settingsService as StockSettings);
       disposers.add(watchViews(app, events));
       // Online play needs Atlas's map view: a tab still deferred since Obsidian started is loaded when hosting starts and
       // when a player comes in, and Start online session then makes sure a scene is presented.
@@ -789,6 +806,9 @@ export function stockAtlasApi(app: App, atlasPlugin: StockPlugin): AtlasApi {
         app.vault.on('rename', (file, old) => { saved.changed(old); saved.changed(file.path); }),
       ] : [];
       disposers.add(() => { for (const ref of vaultRefs) app.vault.offref(ref); });
+      // The game system presets a collection's initiative rules may come from (Atlas 0.21 reads them for players too).
+      const presets = new StockPresets(app);
+      disposers.add(() => presets.dispose());
       disposers.add(presented.onChange(sceneChanged));
       const party = new PartyLinks({
         session: { state: () => onlineSessionStore.getState(), subscribe: (listener) => onlineSessionStore.subscribe(listener) },
@@ -839,7 +859,7 @@ export function stockAtlasApi(app: App, atlasPlugin: StockPlugin): AtlasApi {
           forMap: (mapPath: string | null): MapRules => {
             try {
               const views = mapViews(app).map((view) => ({ mapPath: () => view.atlasStore.getState().mapPath, serviceManager: view.serviceManager }));
-              return stockMapRules(views, mapPath, defaultRules());
+              return stockMapRules(views, mapPath, defaultRules(), (id) => presets.initiativeOf(id));
             } catch (error) {
               console.warn('[Atlas VTT Connect] Could not read the rules of a stock Atlas map; using the defaults:', error);
               return defaultRules();

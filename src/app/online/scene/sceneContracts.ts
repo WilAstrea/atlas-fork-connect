@@ -42,7 +42,7 @@ export interface AssetFile {
 /** What the projection needs: a fingerprint for a path, or null. */
 export interface AssetIds {
   idFor(path: string | null | undefined): string | null;
-  /** The fingerprint of an animated map's video itself (`idFor` gives its still); null for any other file, or while it is hashed. */
+  /** The fingerprint of an animated map's or token's video itself (`idFor` gives its still); null for any other file, or while it is hashed. */
   videoIdFor?(path: string | null | undefined): string | null;
 }
 
@@ -70,6 +70,8 @@ export interface SceneSession {
  */
 /** A scene stacked with the map (Tabletop's `boardLook(...).layers`): vault paths, which become asset ids. */
 export interface BoardLayerLook {
+  /** The Atlas level this layer is (a scene with levels); absent from an older Tabletop. */
+  level?: string;
   elevation: number;
   stands: { x: number; y: number; turn: number };
   image: string;
@@ -87,6 +89,8 @@ export interface BoardLayerLook {
   lights: ReadonlyArray<{
     id: string; x: number; y: number; height: number | null; bright: number; dim: number; color: string; intensity: number;
     animation: string | null; angle: number | null; rotation: number; darkness: boolean; activeBelowAmbient: number | null;
+    /** A beam's full-brightness width in degrees (Atlas 0.22's `innerAngle`); absent from an older Tabletop. */
+    innerAngle?: number | null;
     /** A surface light's outline (lava, acid). */
     area?: ReadonlyArray<{ x: number; y: number }>;
   }>;
@@ -111,7 +115,7 @@ export interface BoardShapeLook {
 
 /** The ground round a map as Tabletop hands it (its Ground panel); the material by its vault folder (an id of the look's `materials`). */
 export interface BoardGroundLook {
-  readonly mode: 'board' | 'horizon' | 'water' | 'lava' | 'acid';
+  readonly mode: 'board' | 'horizon' | 'water' | 'lava' | 'acid' | 'painted';
   readonly material?: string;
   readonly noise: string;
   readonly strength: number;
@@ -119,8 +123,10 @@ export interface BoardGroundLook {
   readonly margin: number;
   readonly tile: number;
   readonly water: { kind: string; amount: number; direction: number; tint: string; clarity: number };
-  readonly lava?: { kind: string; amount: number; direction: number; tint: string; clarity: number };
+  readonly lava?: { kind: string; amount: number; direction: number; tint: string; clarity: number; style?: string };
   readonly acid?: { kind: string; amount: number; direction: number; tint: string; clarity: number };
+  /** The painted background of the `painted` mode: vault paths of its three pictures, its settings as saved, and its material folder by slot ('' for none). */
+  readonly painted?: { terrain: string; material: string; height: string; settings: unknown; materials: string[]; /** The props picture's path; absent from an older Tabletop. */ props?: string };
 }
 
 export interface BoardLook {
@@ -140,6 +146,13 @@ export interface BoardLook {
   readonly layers?: ReadonlyArray<BoardLayerLook>;
   /** The map's painted water and its motion; absent for none, or from an older Tabletop. */
   readonly water?: BoardWater;
+  /** The lights the GM's kept areas give, as Atlas's placed lights' records; absent for none, while no Tabletop board shows the map, or from an older Tabletop. */
+  readonly areaLights?: ReadonlyArray<{
+    id: string; x: number; y: number; rotation: number; area?: ReadonlyArray<{ x: number; y: number }>;
+    emission: { bright: number; dim: number; color: string; intensity: number; animation: string; angle?: number; innerAngle?: number; darkness?: boolean };
+    /** Where the light reaches past walls that block it, flat `x, y`; absent from an older Tabletop or for a light no wall cuts. */
+    reach?: ReadonlyArray<number>;
+  }>;
   /** The raised shapes on the level shown; absent for none, or from an older Tabletop. */
   readonly shapes?: ReadonlyArray<BoardShapeLook>;
   /** The ground round the map; absent from an older Tabletop. */

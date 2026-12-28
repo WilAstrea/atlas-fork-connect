@@ -18,6 +18,8 @@ import type { PlayerScene, ScenePoint } from '../../scene/sceneTypes';
 import { laserColor, swatchLaserColor } from '../../tools/laserColors';
 import type { PlayerLaser } from '../../tools/toolMessages';
 import { PingModel, type PingRing, type PlayerPing } from '../../tools/pings';
+import { MeasureFades } from './measureFades';
+import { prefersReducedMotion } from '../motion';
 import { templateContains, templateSpan, type MapTemplate, type TemplateShape } from '../../tools/templates';
 import type { ScreenPoint } from '../camera';
 import type { TokenMoves } from '../TokenMoves';
@@ -73,6 +75,8 @@ export interface PlayerToolsOptions {
   laserSize?: number | null;
   /** The tool, the shape, or what the tools draw changed. */
   onChange(): void;
+  /** Whether the viewer asked for less motion: the measures then fade without growing. The page's media query when absent. */
+  reducedMotion?(): boolean;
 }
 
 /** A laser size within Atlas's bounds. */
@@ -105,6 +109,8 @@ export class PlayerTools implements TokenGrab {
   private readonly pings = new PingModel();
   /** The scene's lasting templates, as the GM last sent them. */
   private templates: MapTemplate[] = [];
+  /** The templates' fade and growth in and out as Atlas's measures have. */
+  private readonly fades: MeasureFades;
   /** The template being dragged out. */
   private draft: { start: ScenePoint; end: ScenePoint } | null = null;
   /** The tool whose press is in progress: it gets the moves and the release. */
@@ -112,6 +118,7 @@ export class PlayerTools implements TokenGrab {
   private connected = false;
 
   constructor(private readonly options: PlayerToolsOptions) {
+    this.fades = new MeasureFades(() => options.reducedMotion?.() ?? prefersReducedMotion());
     this.pickedColor = swatchLaserColor(options.laserColor);
     this.pickedSize = clampSize(options.laserSize ?? DEFAULT_LASER_POINTER_SETTINGS.size);
     this.ruler = new DragRulerTool(() => options.onChange());
@@ -233,6 +240,7 @@ export class PlayerTools implements TokenGrab {
       this.lasers.clear();
       this.pings.clear();
       this.templates = [];
+      this.fades.reset();
     }
     this.options.onChange();
   }
@@ -264,6 +272,7 @@ export class PlayerTools implements TokenGrab {
   receiveTemplates(sceneId: string, templates: readonly MapTemplate[]): void {
     if (!this.scene || sceneId !== this.scene.sceneId) return;
     this.templates = [...templates];
+    this.fades.set(this.templates, this.options.now());
     this.options.onChange();
   }
 
@@ -353,15 +362,15 @@ export class PlayerTools implements TokenGrab {
       pings: this.pings.frame(this.options.now()),
       templates: (this.draft && this.pressed === 'template'
         // Drawn as the measure it becomes: a line one cell wide, a square from the middle of its near side.
-        ? [...this.templates, { id: 'draft', owner: this.self ?? SELF, shape: this.templateShapeChoice, start: this.draft.start, end: this.draft.end, color: this.selfColor(), ...(this.templateShapeChoice === 'line' ? { width: this.grid?.geometry.size ?? 70 } : {}) }]
-        : this.templates).map((template) => this.withSize(template)),
+        ? [...this.fades.frame(this.options.now()), { id: 'draft', owner: this.self ?? SELF, shape: this.templateShapeChoice, start: this.draft.start, end: this.draft.end, color: this.selfColor(), ...(this.templateShapeChoice === 'line' ? { width: this.grid?.geometry.size ?? 70 } : {}) }]
+        : this.fades.frame(this.options.now())).map((template) => this.withSize(template)),
       coneOpening: this.grid?.coneOpening ?? Math.PI / 2,
     };
   }
 
   /** A laser is fading: the view keeps drawing. */
   isAnimating(): boolean {
-    return this.lasers.isActive || this.pings.active || this.measure.lingering(this.options.now());
+    return this.lasers.isActive || this.pings.active || this.fades.animating() || this.measure.lingering(this.options.now());
   }
 
   dispose(): void {

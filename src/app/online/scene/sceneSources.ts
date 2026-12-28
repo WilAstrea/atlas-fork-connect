@@ -16,6 +16,10 @@ import type { LightingSource } from './sceneLighting';
 import { SCENE_LIMITS } from './sceneLimits';
 import { addFogStats, fogOverRemoteLimits, fogStats, type FogStats } from './remoteFogLimits';
 import type { MapSize } from './sceneTypes';
+import type { GivenAreaLights } from './sceneAreaLights';
+import type { GivenCuts } from './sceneCuts';
+import { sentViewOf, toldForView, type ToldView } from './sceneToldView';
+import type { GivenRanges } from './sceneRanges';
 
 export type { PresentedSceneSource } from '../atlas/presentedSource';
 export type { SceneSession } from './sceneContracts';
@@ -77,6 +81,14 @@ export interface BoardSource {
   subscribe(listener: () => void): () => void;
   /** Calls `listener` (often) while the GM's 3D camera moves; returns the stop. */
   subscribeCamera(listener: () => void): () => void;
+  /** What the GM's board tells players of its range marks on the map at `mapPath` (the rings of Ranges, the range check), or null for none; absent without a Tabletop that offers them. */
+  rangeMarks?(mapPath: string): GivenRanges | null;
+  /** Calls `listener` when what `rangeMarks` gives may have changed; returns the stop. */
+  subscribeRanges?(listener: () => void): () => void;
+  /** Where the GM's board says walls cut its kept areas on the map at `mapPath` (for a 2D page, which has no walls), or null for none; absent without a Tabletop that offers them. */
+  measureCuts?(mapPath: string): { cuts: GivenCuts; view?: ToldView } | null;
+  /** Calls `listener` when what `measureCuts` gives may have changed; returns the stop. */
+  subscribeCuts?(listener: () => void): () => void;
   /** The cutscene running on the GM's board (Tabletop's `api.cutscene`), or null; absent without a Tabletop that offers one. */
   cutscene?(): GmCutscene | null;
   /** Calls `listener` when `cutscene()` changed (started, stepped, changed scene, ended); returns the stop. */
@@ -120,7 +132,21 @@ export function sliceOf(snapshot: SceneSnapshot): Slice {
     (snapshot.objects as { pins?: unknown }).pins,
     // And its token settings: the instance badges and ring size players see follow them.
     (snapshot as { tokenSettings?: unknown }).tokenSettings,
+    // The zones' light and the openings of the level shown (`projectBoard`), and the levels below it (a stock Atlas's snapshot carries them).
+    (snapshot.objects as { lightZones?: unknown }).lightZones, (snapshot.objects as { levelSurfaces?: unknown }).levelSurfaces,
+    // The scene's weather (`projectBoard`).
+    (snapshot as { weather?: unknown }).weather,
+    // The fog's picture (`projectBoard`).
+    (snapshot as { fogLook?: unknown }).fogLook,
+    ...levelStackSlice((snapshot as { levelStack?: unknown }).levelStack),
   ];
+}
+
+/** The parts of a snapshot's `levelStack` a change of which is a change of the board (each by reference). */
+function levelStackSlice(stack: unknown): unknown[] {
+  if (typeof stack !== 'object' || stack === null) return [undefined, undefined, undefined, undefined];
+  const { levels, viewed, surfaces, tokens } = stack as Record<string, unknown>;
+  return [levels, viewed, surfaces, tokens];
 }
 
 export function sameSlice(a: Slice, b: Slice): boolean {
@@ -160,11 +186,45 @@ export class FogCoverageCache {
   }
 }
 
+/** Where the GM's board says walls cut its kept areas on `mapPath`; a board that fails to answer tells none. */
+function readCutsGiven(board: Pick<BoardSource, 'measureCuts'>, mapPath: string | null, snapshot?: Parameters<typeof sentViewOf>[0]): GivenCuts | null {
+  try {
+    const given = mapPath === null ? null : board.measureCuts?.(mapPath) ?? null;
+    // Cuts made on another level or scene tab of the same map are not this scene's.
+    return given && (!snapshot || toldForView(given.view, sentViewOf(snapshot))) ? given.cuts : null;
+  } catch (error) {
+    console.warn('[Atlas VTT Connect] Could not read the Tabletop measure cuts:', error);
+    return null;
+  }
+}
+
+/** The lights the GM's board says its kept areas give on `mapPath` (the look's `areaLights`); a board that fails to answer tells none. */
+function readAreaLightsGiven(board: Pick<BoardSource, 'lookFor'>, mapPath: string | null): GivenAreaLights | null {
+  try {
+    return mapPath === null ? null : board.lookFor(mapPath)?.areaLights ?? null;
+  } catch (error) {
+    console.warn('[Atlas VTT Connect] Could not read the Tabletop area lights:', error);
+    return null;
+  }
+}
+
+/** What the GM's board tells of its range marks on `mapPath`; a board that fails to answer tells none. */
+export function readGiven(board: Pick<BoardSource, 'rangeMarks'>, mapPath: string | null, snapshot?: Parameters<typeof sentViewOf>[0]): GivenRanges | null {
+  try {
+    const given = mapPath === null ? null : board.rangeMarks?.(mapPath) ?? null;
+    // Marks made on another level or scene tab of the same map are not this scene's; without a snapshot only the path is told apart.
+    return given && (!snapshot || toldForView(given.view, sentViewOf(snapshot))) ? given : null;
+  } catch (error) {
+    console.warn('[Atlas VTT Connect] Could not read the Tabletop range marks:', error);
+    return null;
+  }
+}
+
 /** What the projection needs of the presented scene besides the snapshot's slice. */
 export function sceneContext(
   snapshot: SceneSnapshot,
-  options: Pick<SceneProjectionOptions, 'collectionGrid' | 'coneAngle' | 'resources' | 'conditions' | 'initiativeRules' | 'handout' | 'resourceVisibility' | 'minis' | 'movement'>,
-): Pick<ProjectionContext, 'mapSize' | 'mapAlignment' | 'collectionGrid' | 'coneAngle' | 'resources' | 'conditions' | 'initiativeRules' | 'handout' | 'resourceShows' | 'minis' | 'movement'> {
+  options: Pick<SceneProjectionOptions, 'collectionGrid' | 'coneAngle' | 'resources' | 'conditions' | 'initiativeRules' | 'handout' | 'resourceVisibility' | 'minis' | 'movement' | 'board'>,
+): Pick<ProjectionContext, 'mapSize' | 'mapAlignment' | 'collectionGrid' | 'coneAngle' | 'resources' | 'conditions' | 'initiativeRules' | 'handout' | 'resourceShows' | 'minis' | 'movement' | 'ranges' | 'cuts' | 'areaLights'> {
   const { mapPath } = snapshot;
   const mapAlignment = readAlignment((snapshot as { mapAlignment?: unknown }).mapAlignment);
   const coneAngle = options.coneAngle?.(mapPath);
@@ -181,5 +241,9 @@ export function sceneContext(
     ...(initiativeRules && { initiativeRules }),
     ...(options.minis ? { minis: options.minis.forMap(mapPath) } : {}),
     ...(options.movement ? { movement: options.movement(mapPath) } : {}),
+    ...(options.board?.rangeMarks ? { ranges: readGiven(options.board, mapPath, snapshot) } : {}),
+    ...(options.board?.measureCuts ? { cuts: readCutsGiven(options.board, mapPath, snapshot) } : {}),
+    // Only a Tabletop that tells the lights of areas (an older one's look has none: then the field is left out).
+    ...(options.board?.available() ? { areaLights: readAreaLightsGiven(options.board, mapPath) } : {}),
   };
 }

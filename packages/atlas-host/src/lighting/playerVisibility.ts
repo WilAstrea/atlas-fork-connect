@@ -12,8 +12,10 @@
  * answered only where Atlas itself shows the scene unlit: dynamic lighting switched off, or a scene saved unlit.
  * What is left out shows players less, never more: the footprints of tokens seen in the dark and the explored memory.
  */
-import type { Disposer, LightingApi, Perception, PlayerVisibility, PlayerVisibilityOptions } from './types';
+import type { BelowVisibility, Disposer, LightingApi, Perception, PlayerVisibility, PlayerVisibilityOptions } from './types';
+import { readStack, shownAt, type LevelStack } from './levelStack';
 import { darknessRaster, MAX_DARKNESS_CELLS_PER_SIDE, type DarknessRaster, type ExploredImage, type Lighting, type MapSize } from './darknessRaster';
+import { coneRegionsOf } from './coneRegions';
 import { ExploredFollower, type ExploredDecoder } from './exploredMemory';
 import type { AmbientLight, LightReach, Point, Polygon, SenseRules, Sight, SightRegion } from './visionRules';
 
@@ -39,7 +41,12 @@ export interface LightingScene {
   mapPath?: string | null | undefined;
   /** The scene's explored memory as saved (a PNG data URL), and the count of edits made to it. */
   exploredMask?: string | null | undefined;
+  /** The saved memories of the levels after the first, by level id (the first level's is `exploredMask`). */
+  exploredMasks?: unknown;
   exploredEdits?: number | undefined;
+  /** The scene's levels, and the one the view shows (an unset or unknown one reads as the first, as Atlas's `viewedLevelId`). */
+  levels?: unknown;
+  viewedLevel?: unknown;
   lighting: { enabled: boolean; exploredMemory?: boolean | undefined };
   objects: { tokens: Record<string, unknown>; fog?: unknown; walls?: unknown; rooms?: unknown; lights?: unknown };
 }
@@ -160,11 +167,56 @@ function memoryIsIn(controller: Controller): boolean {
   return isObject(memory) && memory.ready === true && Boolean(memory.texture) && memory.contextLost === false;
 }
 
+/**
+ * The level whose memory the view shows, and that memory as saved: Atlas's `viewedLevelId` and `exploredMaskOf` (the first level's is
+ * `exploredMask`, the others' are `exploredMasks`). A scene with one level or none has the one memory. Every level has its own: the
+ * first level's must not stand in for the others'.
+ */
+function exploredOfLevel(state: LightingScene): { level: string | null; mask: string | null } {
+  const levels = Array.isArray(state.levels) ? (state.levels as unknown[]).flatMap((each) => (isObject(each) && typeof each.id === 'string' ? [each.id] : [])) : [];
+  if (levels.length < 2) return { level: null, mask: typeof state.exploredMask === 'string' ? state.exploredMask : null };
+  const level = typeof state.viewedLevel === 'string' && levels.includes(state.viewedLevel) ? state.viewedLevel : levels[0]!;
+  const saved = level === levels[0] ? state.exploredMask : field(state.exploredMasks, level);
+  return { level, mask: typeof saved === 'string' ? saved : null };
+}
+
 function cellsPerSide(asked: unknown): number {
   return isNumber(asked) ? Math.min(CELLS.max, Math.max(CELLS.min, Math.round(asked))) : CELLS.default;
 }
 
 const PERCEPTIONS = new Set<string>(['seen', 'sensed', 'unseen']);
+
+/** A level below as Atlas's `BelowLevel` hands out what the rules read of it. */
+interface BelowRule {
+  index: number;
+  sight: Sight;
+  ambient: AmbientLight;
+  reaches: LightReach[];
+}
+
+/** The levels below the view draws through its openings (`LevelsBelow`, private like the rest the reader reaches for): the stack and each ready level. */
+function belowLevelsOf(controller: Controller): { stack: LevelStack; levels: Array<{ id: string; rule: BelowRule; fog: { covers(point: Point): boolean }; roofed: (point: Point) => boolean }> } | null {
+  const below = field(field(controller.renderer, 'view'), 'levelsBelow');
+  if (!isObject(below) || typeof below.currentStack !== 'function') return null;
+  const stack = readStack((below.currentStack as () => unknown).call(below));
+  const map = below.levels;
+  if (!stack || !stack.box || !(map instanceof Map)) return null;
+  const levels: Array<{ id: string; rule: BelowRule; fog: { covers(point: Point): boolean }; roofed: (point: Point) => boolean }> = [];
+  for (const [id, level] of map as Map<unknown, unknown>) {
+    if (typeof id !== 'string' || !isObject(level) || typeof level.ready !== 'function' || typeof level.belowSight !== 'function' || typeof level.fogCoverage !== 'function' || typeof level.roofCovers !== 'function') continue;
+    if (!(level.ready as () => unknown).call(level)) continue;
+    const rule = (level.belowSight as (stack: LevelStack) => unknown).call(level, stack);
+    const fog = (level.fogCoverage as () => unknown).call(level);
+    // Committed fog that cannot be read hides the level, as Atlas's does; fog not yet worked out is not known either.
+    if (!isObject(rule) || !isNumber(rule.index) || !isObject(fog) || typeof fog.covers !== 'function') continue;
+    const sight = readSight(rule.sight);
+    const ambient = readAmbient(rule.ambient);
+    const reaches = readReaches(rule.reaches);
+    if (!sight || !ambient || !reaches) continue;
+    levels.push({ id, rule: { index: rule.index, sight, ambient, reaches }, fog: fog as { covers(point: Point): boolean }, roofed: (point) => (level.roofCovers as (point: Point) => unknown).call(level, point) !== false });
+  }
+  return { stack, levels };
+}
 
 interface Built {
   inputs: readonly unknown[];
@@ -207,6 +259,18 @@ class SightHooks {
   }
 }
 
+/** What the levels below were last drawn from, for a watch: their stack, sight, light and fog (and the tokens, while a level shows through an opening). */
+function belowSignature(controller: Controller | null, state: LightingScene): readonly unknown[] {
+  if (!controller) return [];
+  try {
+    const read = belowLevelsOf(controller);
+    if (!read) return [];
+    return [read.stack, state.objects.tokens, ...read.levels.flatMap(({ rule, fog }) => [rule.sight, rule.ambient, rule.reaches, fog])];
+  } catch {
+    return [];
+  }
+}
+
 export function playerVisibilityApi(deps: PlayerVisibilityDeps): LightingApi {
   const label = deps.label ?? 'Atlas VTT Connect';
   const rasters = new Map<string, Built>();
@@ -223,6 +287,66 @@ export function playerVisibilityApi(deps: PlayerVisibilityDeps): LightingApi {
     return own;
   };
   const hooks = new SightHooks();
+  const belowKept = new Map<string, { inputs: readonly unknown[]; shown: Uint8Array; cellSize: number; cols: number; rows: number }>();
+
+  /**
+   * What players are shown of the levels below through the view's openings: Atlas's own answers (the level's sight below, its light, its
+   * committed fog, the stack that says where each level shows) laid on the same cells as the view's own. A level's cell shows only where the
+   * stack shows that level at every sample of it, the level's sight and light show the map there, and its fog does not cover it. The explored
+   * memory of a level below is left out: that shows less, never more. A roof over a cell's centre hides the cell. Null where Atlas's answers cannot be read.
+   */
+  const belowOf = (view: LightingView, controller: Controller, state: LightingScene, cells: number, map: MapSize): BelowVisibility | null => {
+    const read = belowLevelsOf(controller);
+    const perceiveFn = field(controller.renderer, 'belowTokenPerception');
+    if (!read || typeof perceiveFn !== 'function') return null;
+    const perceive = (perceiveFn as () => unknown).call(controller.renderer);
+    if (typeof perceive !== 'function') return null;
+    const levels: Record<string, { cellSize: number; cols: number; rows: number; shown: Uint8Array }> = {};
+    for (const { id, rule, fog, roofed } of read.levels) {
+      const key = `${view.viewId}:${cells}:below:${id}`;
+      const inputs = [rule.sight, rule.ambient, rule.reaches, read.stack, fog, map.width, map.height, rule.index];
+      let kept = belowKept.get(key);
+      if (!kept || kept.inputs.length !== inputs.length || !kept.inputs.every((input, index) => input === inputs[index])) {
+        const grid = darknessRaster({ sight: rule.sight, ambient: rule.ambient, reaches: rule.reaches }, map, cells, null);
+        const shown = new Uint8Array(grid.dark.length);
+        const inset = [0.2, 0.8];
+        const at = (value: number, limit: number): number => Math.min(value, limit - 0.5);
+        for (let row = 0; row < grid.rows; row++) {
+          for (let col = 0; col < grid.cols; col++) {
+            const index = row * grid.cols + col;
+            if (grid.dark[index]) continue;
+            let all = true;
+            for (const dy of [0.5, ...inset]) for (const dx of [0.5, ...inset]) {
+              if (!all) break;
+              const p = { x: at((col + dx) * grid.cellSize, map.width), y: at((row + dy) * grid.cellSize, map.height) };
+              if (shownAt(read.stack, p) !== rule.index || fog.covers(p)) all = false;
+            }
+            if (all) shown[index] = 1;
+          }
+        }
+        kept = { inputs, shown, cellSize: grid.cellSize, cols: grid.cols, rows: grid.rows };
+        belowKept.delete(key);
+        belowKept.set(key, kept);
+        if (belowKept.size > KEPT_RASTERS * 2) belowKept.delete(belowKept.keys().next().value!);
+      }
+      // A fresh buffer on every call, as for the view's own cells; a roof the level's picture draws over a cell hides it (roofs fade with the party, so asked each time).
+      const shown = kept.shown.slice();
+      for (let index = 0; index < shown.length; index++) {
+        if (!shown[index]) continue;
+        const col = index % kept.cols;
+        const row = (index - col) / kept.cols;
+        const p = { x: Math.min((col + 0.5) * kept.cellSize, map.width - 0.5), y: Math.min((row + 0.5) * kept.cellSize, map.height - 0.5) };
+        if (roofed(p)) shown[index] = 0;
+      }
+      levels[id] = Object.freeze({ cellSize: kept.cellSize, cols: kept.cols, rows: kept.rows, shown });
+    }
+    const tokens: Record<string, Perception> = {};
+    for (const id of Object.keys(state.objects.tokens)) {
+      const seen = (perceive as (id: string) => unknown)(id);
+      if (seen === 'seen' || seen === 'sensed') tokens[id] = seen;
+    }
+    return Object.freeze({ levels: Object.freeze(levels), tokens: Object.freeze(tokens) });
+  };
 
   const raster = (viewId: string, cells: number, lighting: Lighting, map: MapSize, explored: ExploredImage | null, token: string): DarknessRaster => {
     const key = `${viewId}:${cells}:${token}`;
@@ -297,9 +421,10 @@ export function playerVisibilityApi(deps: PlayerVisibilityDeps): LightingApi {
     }
     // Explored memory shows where the scene keeps it and the engine's memory is in; the line-of-sight fallback has none.
     // Read also while no token has vision: the follower must see every erase, undo and map change.
+    const shownLevel = exploredOfLevel(state);
     const memory = followerOf(view.viewId).read({
       keeps: state.lighting.exploredMemory !== false, isMemory: memoryIsIn(controller),
-      mask: typeof state.exploredMask === 'string' ? state.exploredMask : null, edits: isNumber(state.exploredEdits) ? state.exploredEdits : 0, mapPath: state.mapPath ?? null,
+      mask: shownLevel.mask, level: shownLevel.level, edits: isNumber(state.exploredEdits) ? state.exploredEdits : 0, mapPath: state.mapPath ?? null,
     });
     const only = typeof options?.onlyToken === 'string' ? options.onlyToken : null;
     // A point of view shows what that token sees now, and none of what the party remembers.
@@ -309,11 +434,25 @@ export function playerVisibilityApi(deps: PlayerVisibilityDeps): LightingApi {
     // A fresh buffer on every call: the raster is kept between calls, and no caller may change it for another.
     const shown = new Uint8Array(grid.dark.length);
     for (let i = 0; i < shown.length; i++) shown[i] = grid.dark[i] ? 0 : 1;
+    // The levels below, only for the view's own sight and when asked for (a point of view, and the same picture without memory, have none).
+    let below: BelowVisibility | null = null;
+    if (options?.withBelow === true && only === null) {
+      // Whatever fails here shows nothing below; the view's own answer stands.
+      try {
+        below = belowOf(view, controller, state, cellsPerSide(options?.maxCellsPerSide), map);
+      } catch (error) {
+        console.error(`[${label}] The levels below could not be worked out:`, error);
+      }
+    }
+    // The areas of the sight that are vision cones, only for the view's own sight and when asked for.
+    const cones = options?.withCones === true && only === null ? coneRegionsOf(sight) : null;
     return Object.freeze({
       status: 'ready',
       tokens: Object.freeze(tokens),
       darkness: Object.freeze({ cellSize: grid.cellSize, cols: grid.cols, rows: grid.rows, shown }),
       showsExplored: explored !== null,
+      ...(below && { below }),
+      ...(cones && { cones }),
     });
   };
 
@@ -341,6 +480,7 @@ export function playerVisibilityApi(deps: PlayerVisibilityDeps): LightingApi {
         return [
           state.lighting, state.mapLoaded, state.isMapLoading, state.objects.fog, state.objects.walls, state.objects.rooms, state.objects.lights, state.exploredEdits, state.exploredMask, deps.dynamicLighting(),
           controller, lighting?.isEnabled(), lighting?.sightIsCurrent(), lighting?.currentSight(), lighting?.lightReaches(), lighting?.ambientLight(),
+          ...belowSignature(controller, state),
         ];
       };
       const switchedControllerOf = (target: LightingView): Controller | null => (deps.dynamicLighting() === true ? controllerOf(target) : null);

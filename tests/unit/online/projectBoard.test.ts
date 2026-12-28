@@ -30,6 +30,18 @@ function state(walls: unknown[], lights: unknown[] = [], tokens: Record<string, 
   } as never;
 }
 
+describe('projectBoard: the scene explored and unexplored colours', () => {
+  const withLighting = (lighting: Record<string, unknown>) => ({ objects: { walls: {}, lights: {}, tokens: {} }, lighting }) as never;
+  it('are sent as the scene holds them, only where they are colours, and the check accepts them', () => {
+    const sent = projectBoard(withLighting({ enabled: true, ambient: 0.5, exploredColor: '#88aacc', unexploredColor: '#101010' }), 's1', all, {}, look, assets);
+    expect(sent.lighting).toEqual({ enabled: true, ambient: 0.5, ambientColor: null, exploredColor: '#88aacc', unexploredColor: '#101010' });
+    expect(isBoardExtras(sent)).toBe(true);
+    const bad = projectBoard(withLighting({ enabled: true, ambient: 0.5, exploredColor: 'red', unexploredColor: 7 }), 's1', all, {}, look, assets);
+    expect(bad.lighting).toEqual({ enabled: true, ambient: 0.5, ambientColor: null });
+    expect(isBoardExtras({ ...sent, lighting: { ...sent.lighting, exploredColor: 'red' } })).toBe(false);
+  });
+});
+
 describe('projectBoard', () => {
   it('a wall whose middle is under fog is not sent; one in view is, with its look', () => {
     const extras = projectBoard(state([wall('w1', 'solid', 0), wall('w2', 'solid', 600)]), 's1', leftHalf, {}, look, assets);
@@ -349,20 +361,119 @@ describe('projectBoard', () => {
     });
   });
 
+  describe('painted backgrounds', () => {
+    const liquid = { kind: 'ripples', amount: 0.5, direction: 90, tint: '#2D6B78', clarity: 0.6 };
+    const painted = {
+      terrain: 'bg/t.png', material: 'bg/m.png', height: 'bg/h.png', materials: ['mat/wood', '', 'mat/brick'],
+      settings: {
+        v: 1, name: 'Wasteland', materials: ['mat/wood', '', 'mat/brick'], height: { low: -300, high: 5 },
+        patterns: [{ name: 'Dunes', scale: 2, height: 99, roughness: 3.4, shape: 'ridged' }, { name: 'x'.repeat(100), scale: 40, height: 6, roughness: 3, shape: 'weird' }],
+        liquids: { water: liquid, lava: { ...liquid, kind: 'flow', style: 'magma' }, acid: liquid },
+      },
+    };
+    const ground = { mode: 'painted' as const, noise: 'rolling', strength: 0.5, fog: 40, margin: 0, tile: 2, water: liquid, lava: liquid, acid: liquid, painted };
+
+    it('goes with asset ids, its materials by slot, and its settings clamped', () => {
+      const sent = projectBoard(state([]), 's1', all, {}, { ...look, ground }, assets).ground!;
+      expect(sent.mode).toBe('painted');
+      expect(sent.painted).toMatchObject({ terrain: 'id:bg/t.png', material: 'id:bg/m.png', height: 'id:bg/h.png', materials: ['id:mat/wood/c.jpg', '', 'id:mat/brick/c.jpg'] });
+      const settings = sent.painted!.settings;
+      expect(settings.height).toEqual({ low: -100, high: 5 });
+      expect(settings.patterns).toEqual([
+        { name: 'Dunes', scale: 4, height: 40, roughness: 3, shape: 'ridged' },
+        { name: 'x'.repeat(60), scale: 40, height: 6, roughness: 3, shape: 'smooth' },
+      ]);
+      expect(settings.liquids.water.tint).toBe('#2d6b78');
+      expect(settings.liquids.lava.style).toBe('magma');
+      expect(isBoardExtras(projectBoard(state([]), 's1', all, {}, { ...look, ground }, assets))).toBe(true);
+    });
+
+    it('a slot whose material is not hashed yet keeps its place; a missing picture sends the horizon instead', () => {
+      const unhashed = { idFor: (path: string | null | undefined) => (path?.startsWith('mat/') ? null : path ? `id:${path}` : null) };
+      expect(projectBoard(state([]), 's1', all, {}, { ...look, ground }, unhashed).ground!.painted!.materials).toEqual(['', '', '']);
+      const noPicture = { idFor: (path: string | null | undefined) => (path === 'bg/h.png' ? null : path ? `id:${path}` : null) };
+      const sent = projectBoard(state([]), 's1', all, {}, { ...look, ground }, noPicture).ground!;
+      expect(sent.mode).toBe('horizon');
+      expect(sent).not.toHaveProperty('painted');
+    });
+
+    it('its props picture and brushes go too: models by asset id, unknown ones dropped, brushes clamped', () => {
+      const brushes = [
+        { name: 'Pines', props: ['gal/pine.glb', 'gal/missing.glb', 'gal/oak.glb'], density: 999, scale: 0 },
+        { name: 'Gone', props: ['gal/missing.glb'], density: 5, scale: 2 },
+        ...[3, 4, 5, 6, 7, 8].map((n) => ({ name: `B${n}`, props: [], density: 1, scale: 1 })),
+      ];
+      const withProps = { ...ground, painted: { ...painted, props: 'bg/p.png', settings: { ...painted.settings, props: brushes } } };
+      const known = { idFor: (path: string | null | undefined) => (!path || path.includes('missing') ? null : `id:${path}`) };
+      const sent = projectBoard(state([]), 's1', all, {}, { ...look, ground: withProps }, known).ground!.painted!;
+      expect(sent.props).toBe('id:bg/p.png');
+      expect(sent.settings.props).toHaveLength(6);
+      expect(sent.settings.props![0]).toEqual({ name: 'Pines', props: ['id:gal/pine.glb', 'id:gal/oak.glb'], density: 200, scale: 0.1 });
+      expect(sent.settings.props![1]).toEqual({ name: 'Gone', props: [], density: 5, scale: 2 });
+      expect(isBoardExtras(projectBoard(state([]), 's1', all, {}, { ...look, ground: withProps }, known))).toBe(true);
+      // Not hashed yet: no props picture sent, the rest still goes. An older Tabletop sends none of it.
+      const unhashed = { idFor: (path: string | null | undefined) => (path === 'bg/p.png' || !path ? null : `id:${path}`) };
+      const late = projectBoard(state([]), 's1', all, {}, { ...look, ground: withProps }, unhashed).ground!.painted!;
+      expect(late).not.toHaveProperty('props');
+      const old = projectBoard(state([]), 's1', all, {}, { ...look, ground }, assets).ground!.painted!;
+      expect(old).not.toHaveProperty('props');
+      expect(old.settings).not.toHaveProperty('props');
+    });
+
+    it('the checks refuse a bad props picture or brush', () => {
+      const brush = { name: 'Pines', props: ['A'], density: 10, scale: 1 };
+      const extras = projectBoard(state([]), 's1', all, {}, { ...look, ground: { ...ground, painted: { ...painted, props: 'bg/p.png', settings: { ...painted.settings, props: [brush] } } } }, assets);
+      const block = extras.ground!.painted!;
+      expect(isBoardExtras(extras)).toBe(true);
+      const bad = (patch: object): boolean => isBoardExtras({ ...extras, ground: { ...extras.ground!, painted: { ...block, ...patch } } });
+      const withBrushes = (props: unknown[]): boolean => bad({ settings: { ...block.settings, props } });
+      expect(bad({ props: 7 })).toBe(false);
+      expect(withBrushes([brush, brush, brush, brush, brush, brush, brush])).toBe(false);
+      expect(withBrushes([{ ...brush, props: ['a', 'b', 'c', 'd', 'e'] }])).toBe(false);
+      expect(withBrushes([{ ...brush, props: [''] }])).toBe(false);
+      expect(withBrushes([{ ...brush, density: 500 }])).toBe(false);
+      expect(withBrushes([{ ...brush, scale: 0 }])).toBe(false);
+      expect(withBrushes([{ ...brush, props: [] }])).toBe(true);
+    });
+
+    it('the checks refuse a painted block with a bad id or too many patterns', () => {
+      const extras = projectBoard(state([]), 's1', all, {}, { ...look, ground }, assets);
+      const block = extras.ground!.painted!;
+      const pattern = block.settings.patterns[0]!;
+      for (const bad of [{ ...block, terrain: '' }, { ...block, height: 7 }, { ...block, materials: ['a', 'b', 'c', 'd', 'e'] }, { ...block, materials: [''] .concat(['x'.repeat(300)]) },
+        { ...block, settings: { ...block.settings, patterns: [pattern, pattern, pattern, pattern, pattern] } }]) {
+        expect(isBoardExtras({ ...extras, ground: { ...extras.ground!, painted: bad } }), JSON.stringify(bad)).toBe(false);
+      }
+      expect(isBoardExtras({ ...extras, ground: { ...extras.ground!, painted: undefined } })).toBe(false);
+      const settings = block.settings;
+      for (const bad of [{ ...block, settings: { ...settings, patterns: [{ ...pattern, roughness: 2.5 }] } }, { ...block, settings: { ...settings, height: { low: 5, high: -5 } } }]) {
+        expect(isBoardExtras({ ...extras, ground: { ...extras.ground!, painted: bad } }), JSON.stringify(bad)).toBe(false);
+      }
+      // A painted block on a ground that is not painted is refused.
+      expect(isBoardExtras({ ...extras, ground: { ...extras.ground!, mode: 'horizon' } })).toBe(false);
+    });
+  });
+
   describe('lava and acid', () => {
     const motion = { kind: 'still', amount: 0.3, direction: 90, tint: '#2a6f8a', clarity: 0.5 };
-    const lava = { kind: 'flow', amount: 0.35, direction: 90, tint: '#ff5a1f', clarity: 0 };
+    const lava = { kind: 'flow', amount: 0.35, direction: 90, tint: '#ff5a1f', clarity: 0, style: 'magma' };
 
     it("each outline goes as the liquid it is, with the lava and acid motions beside the water's", () => {
       const areas = [{ polygon: [0, 0, 0, 70, 70, 70] }, { polygon: [100, 0, 100, 70, 170, 70], liquid: 'lava' as const }, { polygon: [200, 0, 200, 70, 270, 70], liquid: 'acid' as const }];
-      const sent = projectBoard(state([]), 's1', all, {}, { ...look, water: { areas, motion, lava, acid: { ...lava, kind: 'ripples' } } }, assets);
-      expect(sent.water).toEqual({ areas, motion, lava, acid: { ...lava, kind: 'ripples' } });
+      const acid: { kind: string; amount: number; direction: number; tint: string; clarity: number; style?: string } = { kind: 'ripples', amount: 0.35, direction: 90, tint: '#8bd630', clarity: 0.3 };
+      const sent = projectBoard(state([]), 's1', all, {}, { ...look, water: { areas, motion, lava, acid } }, assets);
+      expect(sent.water).toEqual({ areas, motion, lava, acid });
       expect(isBoardExtras(sent)).toBe(true);
       // What is no liquid of Atlas's is not sent as one; the checks refuse it.
       const odd = projectBoard(state([]), 's1', all, {}, { ...look, water: { areas: [{ polygon: [0, 0, 0, 70, 70, 70], liquid: 'slime' as never }], motion } }, assets);
       expect(odd.water!.areas).toEqual([{ polygon: [0, 0, 0, 70, 70, 70] }]);
       expect(isBoardExtras({ ...sent, water: { areas: [{ polygon: [0, 0, 0, 70, 70, 70], liquid: 'slime' }] } })).toBe(false);
       expect(isBoardExtras({ ...sent, water: { ...sent.water, lava: { ...lava, tint: 'red' } } })).toBe(false);
+      // The kind of lava goes as it is; one Tabletop does not draw is its default kind; none on water or acid.
+      expect(sent.water!.lava!.style).toBe('magma');
+      const odd2 = projectBoard(state([]), 's1', all, {}, { ...look, water: { areas, motion, lava: { ...lava, style: 'plasma' }, acid: { ...acid, style: 'magma' } as typeof acid } }, assets);
+      expect([odd2.water!.lava!.style, (odd2.water!.acid as { style?: string }).style]).toEqual(['crust', undefined]);
+      expect(isBoardExtras({ ...sent, water: { ...sent.water, lava: { ...lava, style: 'x'.repeat(40) } } })).toBe(false);
     });
 
     it("lava's light glows from its surface: it goes with its outline, fewer corners than Atlas keeps, and no beam", () => {
@@ -379,5 +490,117 @@ describe('projectBoard', () => {
       // A light with no area of its own goes as before.
       expect(projectBoard(state([], [{ ...glow, area: undefined }]), 's1', leftHalf, {}, look, assets).lights[0]).not.toHaveProperty('area');
     });
+  });
+
+  it("a beam's inner angle goes with the light, only where it narrows the beam, and is checked on the wire", () => {
+    const beam = (emission: Record<string, unknown>) => projectBoard(state([], [{ id: 'b', x: 10, y: 10, emission: { bright: 5, dim: 20, ...emission } }]), 's1', leftHalf, {}, look, assets);
+    const sent = beam({ angle: 90, innerAngle: 30.456 });
+    expect(sent.lights[0]).toMatchObject({ angle: 90, innerAngle: 30.46 });
+    expect(isBoardExtras(sent)).toBe(true);
+    expect(beam({ angle: 90, innerAngle: 0 }).lights[0]!.innerAngle).toBe(0);
+    // None for a light all around, one as wide as its beam or wider, a stray value, and a light over an area.
+    for (const emission of [{ innerAngle: 30 }, { angle: 90, innerAngle: 90 }, { angle: 90, innerAngle: 200 }, { angle: 90, innerAngle: 'x' }, { angle: 90, innerAngle: Number.NaN }, { angle: 90 }]) {
+      expect(beam(emission).lights[0]).not.toHaveProperty('innerAngle');
+    }
+    const ring = [{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 50 }];
+    expect(projectBoard(state([], [{ id: 'a', x: 10, y: 10, emission: { bright: 5, dim: 20, angle: 90, innerAngle: 30 }, area: ring }]), 's1', leftHalf, {}, look, assets).lights[0]).not.toHaveProperty('innerAngle');
+    const light = sent.lights[0]!;
+    expect(isBoardExtras({ ...sent, lights: [{ ...light, innerAngle: -1 }] })).toBe(false);
+    expect(isBoardExtras({ ...sent, lights: [{ ...light, innerAngle: '30' }] })).toBe(false);
+    // An older plugin sends none.
+    expect(isBoardExtras({ ...sent, lights: [{ ...light, innerAngle: undefined }] })).toBe(true);
+  });
+
+  describe('light zones', () => {
+    const zone = (id: string, x: number, ambient: number, extra: Record<string, unknown> = {}) => ({ id, kind: 'light-zone', polygon: [{ x, y: 100 }, { x: x + 100, y: 100 }, { x: x + 100, y: 200 }, { x, y: 200 }], ambient, ...extra });
+    const withZones = (zones: unknown[], lighting: Record<string, unknown> = { enabled: true, ambient: 0.8, ambientColor: null }) => ({ objects: { walls: {}, lights: {}, tokens: {}, lightZones: Object.fromEntries(zones.map((z) => [(z as { id: string }).id, z])) }, lighting }) as never;
+
+    it('go with their light, in Atlas order, where players see any of them', () => {
+      const sent = projectBoard(withZones([zone('a', 100, 0.2), zone('b', 700, 0.1), zone('c', 400, 0.5, { ambientColor: '#ff0000' })]), 's1', leftHalf, {}, look, assets);
+      expect(sent.zones).toEqual([
+        { polygon: [{ x: 100, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 200 }, { x: 100, y: 200 }], ambient: 0.2 },
+        { polygon: [{ x: 400, y: 100 }, { x: 500, y: 100 }, { x: 500, y: 200 }, { x: 400, y: 200 }], ambient: 0.5, ambientColor: '#ff0000' },
+      ]);
+      expect(isBoardExtras(sent)).toBe(true);
+    });
+
+    it('are not sent with no zones, or in a scene whose lighting is off, and a bad one is refused by the check', () => {
+      expect(projectBoard(withZones([]), 's1', all, {}, look, assets)).not.toHaveProperty('zones');
+      expect(projectBoard(withZones([zone('a', 100, 0.2)], { enabled: false, ambient: 0.8 }), 's1', all, {}, look, assets)).not.toHaveProperty('zones');
+      const sent = projectBoard(withZones([zone('a', 100, 0.2)]), 's1', all, {}, look, assets);
+      expect(isBoardExtras({ ...sent, zones: [{ polygon: [{ x: 0, y: 0 }], ambient: 0.2 }] })).toBe(false);
+      expect(isBoardExtras({ ...sent, zones: [{ ...sent.zones![0], ambient: 3 }] })).toBe(false);
+    });
+
+    it('ride on the first part only', async () => {
+      const { boardParts } = await import('../../../src/app/online/scene/BoardSender');
+      const sent = projectBoard(withZones([zone('a', 100, 0.2)]), 's1', all, {}, look, assets);
+      const parts = boardParts({ ...sent, walls: Array.from({ length: 5000 }, (_, k) => ({ id: `w${k}`, type: 'solid' as const, p1: { x: 0, y: k }, p2: { x: 70, y: k }, height: null, material: null })) });
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts[0]!.zones).toHaveLength(1);
+      expect(parts.slice(1).every((part) => part.zones === undefined)).toBe(true);
+    });
+  });
+
+  describe('openings in the floor', () => {
+    const surface = (id: string, x: number, open: boolean) => ({ id, kind: 'level-surface', level: 'upper', open, polygon: [{ x, y: 100 }, { x: x + 100, y: 100 }, { x: x + 100, y: 200 }, { x, y: 200 }] });
+    const withSurfaces = (list: unknown[]) => ({ objects: { walls: {}, lights: {}, tokens: {}, levelSurfaces: Object.fromEntries(list.map((one) => [(one as { id: string }).id, one])) }, lighting: { enabled: false, ambient: 1 } }) as never;
+
+    it('go with whether each is open or floor, in Atlas order, where players see any of them', () => {
+      const sent = projectBoard(withSurfaces([surface('a', 100, true), surface('b', 700, true), surface('c', 100, false)]), 's1', leftHalf, {}, look, assets);
+      expect(sent.openings).toEqual([
+        { polygon: [{ x: 100, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 200 }, { x: 100, y: 200 }], open: true },
+        { polygon: [{ x: 100, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 200 }, { x: 100, y: 200 }], open: false },
+      ]);
+      expect(isBoardExtras(sent)).toBe(true);
+    });
+
+    it('are not sent where the level has none that is open, and a bad one is refused by the check', () => {
+      expect(projectBoard(withSurfaces([]), 's1', all, {}, look, assets)).not.toHaveProperty('openings');
+      expect(projectBoard(withSurfaces([surface('a', 100, false)]), 's1', all, {}, look, assets)).not.toHaveProperty('openings');
+      const sent = projectBoard(withSurfaces([surface('a', 100, true)]), 's1', all, {}, look, assets);
+      expect(isBoardExtras({ ...sent, openings: [{ polygon: [{ x: 0, y: 0 }], open: true }] })).toBe(false);
+      expect(isBoardExtras({ ...sent, openings: [{ ...sent.openings![0], open: 'yes' }] })).toBe(false);
+    });
+
+    it('ride on the first part only', async () => {
+      const { boardParts } = await import('../../../src/app/online/scene/BoardSender');
+      const sent = projectBoard(withSurfaces([surface('a', 100, true)]), 's1', all, {}, look, assets);
+      const parts = boardParts({ ...sent, walls: Array.from({ length: 5000 }, (_, k) => ({ id: `w${k}`, type: 'solid' as const, p1: { x: 0, y: k }, p2: { x: 70, y: k } })) as never });
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts[0]!.openings).toHaveLength(1);
+      expect(parts.slice(1).every((part) => part.openings === undefined)).toBe(true);
+    });
+  });
+});
+
+describe('projectBoard: the lights the GM kept areas give', () => {
+  const given = (areaLights: unknown[]): BoardLook => ({ ...look, areaLights } as never);
+  const circle = { id: 'measure:a', x: 100, y: 100, rotation: 0, emission: { bright: 10, dim: 25, color: '#ffaa33', intensity: 1, animation: 'torch' } };
+  const cone = { id: 'measure:c', x: 200, y: 100, rotation: 90, emission: { bright: 5, dim: 15, color: '#88aaff', intensity: 1, animation: 'none', angle: 60, innerAngle: 20 } };
+  const square = { id: 'measure:s', x: 300, y: 100, rotation: 0, area: [{ x: 250, y: 50 }, { x: 350, y: 50 }, { x: 350, y: 150 }, { x: 250, y: 150 }], emission: { bright: 5, dim: 10, color: '#ffffff', intensity: 1, animation: 'none' } };
+  const dark = { id: 'measure:d', x: 400, y: 100, rotation: 0, emission: { bright: 0, dim: 10, color: '#000000', intensity: 1, animation: 'none', darkness: true } };
+
+  it('go with the map own lights, as the same records, where players see them', () => {
+    const sent = projectBoard(state([]), 's1', all, {}, given([circle, cone, square, dark]), assets);
+    expect(sent.lights.map((light) => light.id)).toEqual(['measure:a', 'measure:c', 'measure:s', 'measure:d']);
+    expect(sent.lights[0]).toEqual({ id: 'measure:a', x: 100, y: 100, height: null, color: '#ffaa33', bright: 10, dim: 25, intensity: 1, animation: 'torch', angle: null, rotation: 0, darkness: false, activeBelowAmbient: null });
+    expect(sent.lights[1]).toMatchObject({ angle: 60, innerAngle: 20, rotation: 90 });
+    expect(sent.lights[2]).toMatchObject({ area: [250, 50, 350, 50, 350, 150, 250, 150], angle: null });
+    expect(sent.lights[3]).toMatchObject({ darkness: true, dim: 10 });
+    expect(isBoardExtras(sent)).toBe(true);
+    // Standing where players see only: x < 500 is shown here.
+    expect(projectBoard(state([]), 's1', leftHalf, {}, given([circle, { ...circle, id: 'measure:far', x: 900 }]), assets).lights.map((light) => light.id)).toEqual(['measure:a']);
+  });
+
+  it('are none on a scene that is not lit, and none where the look tells none (an older Tabletop, no board open)', () => {
+    const unlit = { objects: { walls: {}, lights: {}, tokens: {} }, lighting: { enabled: false, ambient: 1 } } as never;
+    expect(projectBoard(unlit, 's1', all, {}, given([circle]), assets).lights).toEqual([]);
+    expect(projectBoard(state([]), 's1', all, {}, look, assets).lights).toEqual([]);
+  });
+
+  it('a record that is no light is left out, the rest still go', () => {
+    const sent = projectBoard(state([]), 's1', all, {}, given([{ id: '', x: 1, y: 1, rotation: 0, emission: circle.emission }, { id: 'measure:x', x: 1, y: 1, rotation: 0 }, { id: 'measure:y', x: 'no', y: 1, rotation: 0, emission: circle.emission }, circle]), assets);
+    expect(sent.lights.map((light) => light.id)).toEqual(['measure:a']);
   });
 });
